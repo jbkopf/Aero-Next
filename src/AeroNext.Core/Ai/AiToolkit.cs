@@ -937,6 +937,33 @@ public static class AiToolkit
     }
 
     /// <summary>
+    /// Swap-keeps-count follow-up: how many aircraft of
+    /// <paramref name="newType"/> an idle-unit swap keeps on the route -
+    /// enough to carry what the route really carried last quarter
+    /// (BestAvailableCarried), at least 1, and never more than the route
+    /// flies now or the unreserved idle units of the new type on hand (the
+    /// engine's own limits). Sizing to real traffic rather than the old
+    /// aircraft count is what stops a swap to a much bigger type from
+    /// landing three widebodies on a route two narrowbodies used to fill.
+    /// </summary>
+    public static int SwapAircraftCount(StrategyContext context, RouteLoad load, AircraftType newType, StopList stops, IReadOnlySet<int> reservedUnitIds)
+    {
+        var idleOfType = context.OwnFleet.Idle.Count(u => u.Type.Id == newType.Id && !reservedUnitIds.Contains(u.Id));
+        var ceiling = Math.Min(load.Route.AircraftCount, idleOfType);
+        var seatsPerAircraft = new Route(load.Route.Origin, load.Route.Destination, newType, AircraftCount: 1, Stops: stops).SeatsPerQuarter;
+
+        if (ceiling <= 1 || seatsPerAircraft <= 0)
+        {
+            return 1;
+        }
+
+        var carried = BestAvailableCarried(load.Route, load.PassengersCarried, context);
+        var needed = (int)Math.Min(int.MaxValue, (carried + seatsPerAircraft - 1) / seatsPerAircraft);
+
+        return Math.Clamp(needed, 1, ceiling);
+    }
+
+    /// <summary>
     /// AI-type-swap follow-up: builds the real order(s) for a winning
     /// EvaluateTypeSwapCandidate result. Unlike TryProposeCandidate, no
     /// gate-slot or city-wide-capacity reservation is needed at all - a
@@ -977,9 +1004,16 @@ public static class AiToolkit
                 return;
             }
 
-            var idleUnit = context.OwnFleet.Idle.Where(u => u.Type.Id == candidate.Value.Type.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).First();
-            reservedUnitIds.Add(idleUnit.Id);
-            orders.Add(new AdjustRouteOrder(load.Route.Origin, load.Route.Destination, candidate.Value.Type, SwapStops(load.Route, candidate.Value.Type)!.Value));
+            var stops = SwapStops(load.Route, candidate.Value.Type)!.Value;
+            var count = SwapAircraftCount(context, load, candidate.Value.Type, stops, reservedUnitIds);
+            var idleUnits = context.OwnFleet.Idle.Where(u => u.Type.Id == candidate.Value.Type.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).Take(count);
+
+            foreach (var idleUnit in idleUnits)
+            {
+                reservedUnitIds.Add(idleUnit.Id);
+            }
+
+            orders.Add(new AdjustRouteOrder(load.Route.Origin, load.Route.Destination, candidate.Value.Type, stops, count));
             spent += 1;
         }
         else if (candidate.Value.CanBuyOutright)

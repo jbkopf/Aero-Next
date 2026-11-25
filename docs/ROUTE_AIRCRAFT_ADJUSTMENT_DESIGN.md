@@ -50,6 +50,20 @@ notification, so they aren't surprised by it.
 
 ## Decided scope
 
+> **Superseded in part (2026-11-24, decided by the user):** a swap no
+> longer always resets to 1. `AdjustRouteOrder.AircraftCount` (default 1)
+> lets the player keep from 1 up to the lower of the aircraft being
+> replaced and the idle units of the new type on hand
+> (`RouteAdjustmentOptions.MaxSwapCount`). Still exactly 1 action whatever
+> the count; it never adds capacity, so growth past the old count is still
+> ordinary `RouteOrder` growth. A new gate-scarce stop needs one free slot
+> per aircraft kept. Why: a 300-game Hard sweep found swaps were the main
+> source of parked aircraft - each one reset its route to 1 and left on
+> average 1.5 aircraft idle (about 25,000 across the sweep). The AI sizes
+> its count to the passengers the route really carried
+> (`AiToolkit.SwapAircraftCount`). The bullets below are the original
+> reset-to-1 design, kept for the reasoning.
+
 Answered directly by the user (recorded here so the reasoning survives
 past this conversation):
 

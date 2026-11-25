@@ -63,7 +63,7 @@ public static class BriefingGenerator
             {
                 items.Add(new BriefingItem(
                     ExceptionKind.RouteAircraftTypeChanged,
-                    $"{route.Origin.Id}-{route.Destination.Id}: aircraft changed to {route.Aircraft.Id}, capacity reset to 1 aircraft, fare reset to {route.FarePerPassenger}"));
+                    $"{route.Origin.Id}-{route.Destination.Id}: aircraft changed to {route.Aircraft.Id}, now {route.AircraftCount} aircraft (was {previousRouteByKey[QuarterEngine.RouteKey(route)].AircraftCount}), fare reset to {route.FarePerPassenger}"));
             }
 
             var previousLoadFactorByRoute = previous.Plan.RouteUsage.ToDictionary(u => QuarterEngine.RouteKey(u.Route), u => u.LoadFactor);

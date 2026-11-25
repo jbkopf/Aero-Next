@@ -96,4 +96,38 @@ public class RouteAdjustmentOptionsTests
 
         Assert.Empty(eligible);
     }
+
+    [Theory]
+    [InlineData(3, 5, 3)] // capped by the route's current count
+    [InlineData(3, 2, 2)] // capped by idle units of the new type
+    [InlineData(1, 4, 1)]
+    public void MaxSwapCount_IsTheLowerOfRouteCountAndIdleUnits(int routeCount, int idleUnits, int expected)
+    {
+        var route = new Route(A, B, CurrentType, AircraftCount: routeCount);
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, InRangeIdle, quantity: idleUnits, FleetOwnershipMode.Owned);
+
+        Assert.Equal(expected, RouteAdjustmentOptions.MaxSwapCount(route, fleet, InRangeIdle));
+    }
+
+    [Fact]
+    public void MaxSwapCount_AssignedUnitsDontCount()
+    {
+        var route = new Route(A, B, CurrentType, AircraftCount: 3);
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, InRangeIdle, quantity: 3, FleetOwnershipMode.Owned);
+        fleet = FleetLedger.Assign(fleet, fleet.Units.First().Id, "elsewhere");
+
+        Assert.Equal(2, RouteAdjustmentOptions.MaxSwapCount(route, fleet, InRangeIdle));
+    }
+
+    [Fact]
+    public void MaxSwapCount_IneligibleType_IsZero()
+    {
+        var route = new Route(A, B, CurrentType, AircraftCount: 3);
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, OutOfRangeIdle, quantity: 3, FleetOwnershipMode.Owned);
+        fleet = FleetLedger.ApplyDelivery(fleet, CurrentType, quantity: 3, FleetOwnershipMode.Owned);
+
+        Assert.Equal(0, RouteAdjustmentOptions.MaxSwapCount(route, fleet, OutOfRangeIdle)); // out of range
+        Assert.Equal(0, RouteAdjustmentOptions.MaxSwapCount(route, fleet, CurrentType));    // same type
+        Assert.Equal(0, RouteAdjustmentOptions.MaxSwapCount(route, fleet, InRangeIdle));    // none idle
+    }
 }

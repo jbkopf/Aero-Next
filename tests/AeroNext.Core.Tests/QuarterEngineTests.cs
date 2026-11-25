@@ -2210,6 +2210,137 @@ public class QuarterEngineTests
         Assert.Equal("a-b", newUnit.AssignedRouteKey);
     }
 
+    private static AirlineFleet FleetFlyingAB(int oldOnRoute, int idleNew)
+    {
+        var withOld = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, quantity: oldOnRoute, FleetOwnershipMode.Owned);
+        var assigned = withOld.Units.Select(u => u.Id).ToList().Aggregate(withOld, (f, id) => FleetLedger.Assign(f, id, "a-b"));
+        return FleetLedger.ApplyDelivery(assigned, OtherAircraft, quantity: idleNew, FleetOwnershipMode.Owned);
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_KeepsTheChosenCount_ForOneAction()
+    {
+        // Swap-keeps-count follow-up: 3 old aircraft replaced by 3 of the
+        // new type in one order - still 1 action, every old unit freed.
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 3, FareOverride: Money.FromDollars(999)) };
+        var order = new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: 3);
+
+        var result = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, b }, demandModel, FleetFlyingAB(oldOnRoute: 3, idleNew: 4));
+
+        Assert.Single(result.AppliedOrders);
+        Assert.Equal(1, QuarterEngine.Cost(order, existing));
+        var route = result.Routes.Single();
+        Assert.Equal(OtherAircraft, route.Aircraft);
+        Assert.Equal(3, route.AircraftCount);
+        Assert.Null(route.FareOverride);
+        Assert.All(result.UpdatedFleet!.Units.Where(u => u.Type == Aircraft), u => Assert.Null(u.AssignedRouteKey));
+        var newUnits = result.UpdatedFleet.Units.Where(u => u.Type == OtherAircraft).OrderBy(u => u.Id).ToList();
+        Assert.Equal(new[] { "a-b", "a-b", "a-b", null }, newUnits.Select(u => u.AssignedRouteKey)); // lowest ids first, the 4th stays idle
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_FewerThanTheRouteHad_Applies()
+    {
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 3) };
+        var order = new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: 2);
+
+        var result = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, b }, demandModel, FleetFlyingAB(oldOnRoute: 3, idleNew: 3));
+
+        Assert.Equal(2, result.Routes.Single().AircraftCount);
+        Assert.Equal(2, result.UpdatedFleet!.Units.Count(u => u.AssignedRouteKey == "a-b"));
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_MoreThanTheRouteHas_Rejected()
+    {
+        // Growth stays RouteOrder's job - a swap can't add capacity.
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 2) };
+        var order = new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: 3);
+
+        var result = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, b }, demandModel, FleetFlyingAB(oldOnRoute: 2, idleNew: 3));
+
+        Assert.Single(result.RejectedOrders);
+        Assert.Equal(Aircraft, result.Routes.Single().Aircraft);
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_FewerIdleUnitsThanRequested_Rejected()
+    {
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 3) };
+        var order = new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: 3);
+
+        var result = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, b }, demandModel, FleetFlyingAB(oldOnRoute: 3, idleNew: 2));
+
+        Assert.Single(result.RejectedOrders);
+        Assert.Equal(3, result.UpdatedFleet!.Units.Count(u => u.AssignedRouteKey == "a-b" && u.Type == Aircraft)); // untouched
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void RunQuarter_AdjustRouteOrder_CountBelowOne_Rejected(int count)
+    {
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 2) };
+        var order = new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: count);
+
+        var withFleet = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, b }, demandModel, FleetFlyingAB(oldOnRoute: 2, idleNew: 2));
+        var permissive = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, b }, demandModel);
+
+        Assert.Single(withFleet.RejectedOrders);
+        Assert.Single(permissive.RejectedOrders);
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_PermissiveMode_CappedAtTheRoutesCurrentCount()
+    {
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 3) };
+
+        var kept = QuarterEngine.RunQuarter(1, existing, QuarterEngine.BaseActionCap, new[] { new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: 3) }, new[] { a, b }, demandModel);
+        var tooMany = QuarterEngine.RunQuarter(1, existing, QuarterEngine.BaseActionCap, new[] { new AdjustRouteOrder(a, b, OtherAircraft, AircraftCount: 4) }, new[] { a, b }, demandModel);
+
+        Assert.Equal(3, kept.Routes.Single().AircraftCount);
+        Assert.Single(tooMany.RejectedOrders);
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_KeepingFullCountAtAFullGateway_NeverRejected()
+    {
+        // Keeping all 3 aircraft holds the gateway's slot usage flat, so a
+        // fully spent gateway still doesn't block it.
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var gateway = MakeGateway("gw", 1, 1, 50, gateCapacity: 3);
+        var existing = new[] { new Route(a, gateway, Aircraft, AircraftCount: 3) };
+        var withThreeOld = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, quantity: 3, FleetOwnershipMode.Owned);
+        var assigned = withThreeOld.Units.Select(u => u.Id).ToList().Aggregate(withThreeOld, (f, id) => FleetLedger.Assign(f, id, RouteKeyStringForTests(a, gateway)));
+        var fleet = FleetLedger.ApplyDelivery(assigned, OtherAircraft, quantity: 3, FleetOwnershipMode.Owned);
+        var order = new AdjustRouteOrder(a, gateway, OtherAircraft, AircraftCount: 3);
+
+        var result = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { order }, new[] { a, gateway }, demandModel, fleet,
+            availableSlotsByCity: new Dictionary<string, int> { ["gw"] = 0 });
+
+        Assert.Single(result.AppliedOrders);
+        Assert.Equal(3, result.Routes.Single().AircraftCount);
+    }
+
     [Fact]
     public void RunQuarter_AdjustRouteOrder_PermissiveMode_NoFleetTracked_StillApplies()
     {

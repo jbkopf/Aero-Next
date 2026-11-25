@@ -15,11 +15,8 @@ public static class RouteAdjustmentOptions
     /// airline holds at least 1 idle unit of it, it can physically reach
     /// this route's distance, and it isn't the route's own current type
     /// (AdjustRouteOrder itself would reject that — see its own doc
-    /// comment). Since a swap always lands on exactly 1 aircraft
-    /// regardless of how many were there before, the menu only needs to
-    /// know *which* types are legal, not how many idle units of each
-    /// exist — unlike RouteOrder's own idle-unit-count question, which a
-    /// separate, already-existing query answers for ordinary growth.
+    /// comment). How many aircraft of a chosen type the swap can keep is
+    /// MaxSwapCount's question.
     ///
     /// Range is checked against the route's current stops, leg by leg
     /// (docs/MULTI_STOP_ROUTES_DESIGN.md) - a type that could only fly the
@@ -32,4 +29,16 @@ public static class RouteAdjustmentOptions
             .Where(type => type.Id != route.Aircraft.Id && RoutePath.IsWithinRange(route.Origin, route.Stops, route.Destination, type))
             .OrderBy(type => type.Id, StringComparer.Ordinal)
             .ToList();
+
+    /// <summary>
+    /// The largest AircraftCount an AdjustRouteOrder to
+    /// <paramref name="type"/> can ask for on this route: the lower of the
+    /// aircraft the route flies now and the idle units of that type on
+    /// hand. 0 when the type isn't eligible at all (see
+    /// EligibleTypesForSwap) - the menu offers 1 through this number.
+    /// </summary>
+    public static int MaxSwapCount(Route route, AirlineFleet fleet, AircraftType type) =>
+        EligibleTypesForSwap(route, fleet).Any(t => t.Id == type.Id)
+            ? Math.Min(route.AircraftCount, fleet.Idle.Count(u => u.Type.Id == type.Id))
+            : 0;
 }
