@@ -170,7 +170,7 @@ The core is a plain .NET class library. It must be runnable and testable
 without launching an engine — `dotnet test` in a terminal, sub-second. This
 is the primary development feedback loop.
 
-**Stack:** Godot 4 + C# (.NET 8). Godot is MIT, no revenue share.
+**Stack:** Godot 4 + C# (.NET 10). Godot is MIT, no revenue share.
 VS Code as editor. GitHub + Actions for CI.
 
 **Data lives in JSON/CSV in the repo**, not baked into code. Cities, aircraft
