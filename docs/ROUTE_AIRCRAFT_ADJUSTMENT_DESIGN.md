@@ -59,10 +59,22 @@ notification, so they aren't surprised by it.
 > ordinary `RouteOrder` growth. A new gate-scarce stop needs one free slot
 > per aircraft kept. Why: a 300-game Hard sweep found swaps were the main
 > source of parked aircraft - each one reset its route to 1 and left on
-> average 1.5 aircraft idle (about 25,000 across the sweep). The AI sizes
-> its count to the passengers the route really carried
-> (`AiToolkit.SwapAircraftCount`). The bullets below are the original
-> reset-to-1 design, kept for the reasoning.
+> average 1.5 aircraft idle (about 25,000 across the sweep). The bullets
+> below are the original reset-to-1 design, kept for the reasoning.
+>
+> **AI sizing (2026-11-25, decided by the user):** the AI sizes a swap to
+> the route's expected demand from what a player sees of their own route
+> (`AiToolkit.ExpectedRouteDemand`): passengers carried last quarter plus
+> the ones it turned away, split with every rival on the pair. The target
+> (`AiToolkit.SwapTargetCount`) is enough new aircraft for that, from 1 up
+> to the route's current count. With that many idle units of the new type
+> on hand it swaps now; with fewer it buys or leases the shortfall in one
+> order (1 action) and swaps once they arrive. A distressed airline never
+> acquires for a swap and uses the idle units it has. Measured on the
+> same 300-game Hard sweep only sizing to idle units on hand left 84% of
+> swaps on multi-aircraft routes keeping one aircraft: 62% of those had
+> only 0-1 idle units of the new type, because the AI acquired swap
+> aircraft one at a time.
 
 Answered directly by the user (recorded here so the reasoning survives
 past this conversation):

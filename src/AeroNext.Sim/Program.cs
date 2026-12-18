@@ -297,7 +297,8 @@ for (var q = 1; q <= campaignQuarters; q++)
             RegionsLedLastQuarter: DominanceTrackedRegions.All.Where(r => campaignDominance.StreakFor(name, r) >= 1).ToHashSet(),
             TargetRegionCountOverride: campaignRegionCounts.TargetRegionCount,
             PurchasableTypes: campaignPurchasableTypes,
-            LeasableTypes: campaignLeasableTypes);
+            LeasableTypes: campaignLeasableTypes,
+            AircraftOnOrderByTypeId: campaignAircraftOrderBoard.OnOrderByTypeId(name));
         var campaignStrategy = BaselineAi.SelectStrategy(campaignCurrentStrategyByName[name], q, campaignStrategyContext);
         campaignCurrentStrategyByName[name] = campaignStrategy;
         var orders = campaignStrategy.DecideOrders(campaignStrategyContext);

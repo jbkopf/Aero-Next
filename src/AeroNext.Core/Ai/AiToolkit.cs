@@ -785,7 +785,7 @@ public static class AiToolkit
             ReserveCityWideSlots(origin, destination, citySpendReservedByCity);
             spent += 1;
         }
-        else
+        else if (context.OnOrder(best.Value.Aircraft) == 0) // one already on order will arrive idle and open it then
         {
             // Leasing resolves next quarter now (two-phase,
             // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it alone, 1
@@ -931,36 +931,74 @@ public static class AiToolkit
         }
 
         var canBuyOutright = context.AvailableCash is not null
+            && CanPurchase(context, best.Type)
             && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(best.Type));
 
         return (best.Type, delta, best.UsesIdleUnit, canBuyOutright);
     }
 
     /// <summary>
-    /// Swap-keeps-count follow-up: how many aircraft of
-    /// <paramref name="newType"/> an idle-unit swap keeps on the route -
-    /// enough to carry what the route really carried last quarter
-    /// (BestAvailableCarried), at least 1, and never more than the route
-    /// flies now or the unreserved idle units of the new type on hand (the
-    /// engine's own limits). Sizing to real traffic rather than the old
-    /// aircraft count is what stops a swap to a much bigger type from
-    /// landing three widebodies on a route two narrowbodies used to fill.
+    /// The passengers this airline could expect on one of its own routes
+    /// with unlimited seats, from what a player sees of that route: the
+    /// ones it really carried last quarter (BestAvailableCarried) plus its
+    /// unmet demand (UnmetDemand - the ones it turned away, split with
+    /// every rival on the pair).
     /// </summary>
-    public static int SwapAircraftCount(StrategyContext context, RouteLoad load, AircraftType newType, StopList stops, IReadOnlySet<int> reservedUnitIds)
+    public static long ExpectedRouteDemand(StrategyContext context, Route route, long soloCarried)
     {
-        var idleOfType = context.OwnFleet.Idle.Count(u => u.Type.Id == newType.Id && !reservedUnitIds.Contains(u.Id));
-        var ceiling = Math.Min(load.Route.AircraftCount, idleOfType);
+        var carried = BestAvailableCarried(route, soloCarried, context);
+        return carried + UnmetDemand(context, route, carried);
+    }
+
+    /// <summary>
+    /// Passengers a route would gain from more seats: none when it had
+    /// empty seats last quarter (from rivals or thin demand); otherwise
+    /// the ones it turned away (LastQuarterTurnedAwayByRoute - local
+    /// passengers and connecting ones for whom this leg was the full one,
+    /// docs/CONNECTING_PASSENGERS_DESIGN.md), split evenly with every
+    /// rival on the pair, or without that record the pair's own local
+    /// demand split the same way, less what it already carries.
+    /// </summary>
+    private static long UnmetDemand(StrategyContext context, Route route, long currentCarried)
+    {
+        if (currentCarried < route.SeatsPerQuarter)
+        {
+            return 0;
+        }
+
+        var pairKey = QuarterEngine.NormalizedPairKey(route.Origin, route.Destination);
+        var rivalPresence = context.RivalPresenceByPairKey?.GetValueOrDefault(pairKey) ?? 0;
+
+        return context.LastQuarterTurnedAwayByRoute is { } turnedAway
+            ? turnedAway.GetValueOrDefault(pairKey) / (rivalPresence + 1)
+            : Math.Max(0, context.DemandModel.ForPair(route.Origin, route.Destination).PassengersPerQuarter / (rivalPresence + 1) - currentCarried);
+    }
+
+    /// <summary>
+    /// Swap-sizing follow-up (2026-11-25): how many aircraft of
+    /// <paramref name="newType"/> a swap should put on the route - enough
+    /// seats for the route's expected demand (ExpectedRouteDemand: what it
+    /// carried plus what it turned away last quarter), at least 1, and
+    /// never more than the route flies now (the engine's own limit on an
+    /// AdjustRouteOrder). Sizing to demand rather than the old aircraft
+    /// count is what stops a swap to a much bigger type from landing three
+    /// widebodies on a route two narrowbodies used to fill - and counting
+    /// turned-away passengers is what stops a full route from being
+    /// re-fleeted smaller than its real market.
+    /// </summary>
+    public static int SwapTargetCount(StrategyContext context, RouteLoad load, AircraftType newType, StopList stops)
+    {
         var seatsPerAircraft = new Route(load.Route.Origin, load.Route.Destination, newType, AircraftCount: 1, Stops: stops).SeatsPerQuarter;
 
-        if (ceiling <= 1 || seatsPerAircraft <= 0)
+        if (load.Route.AircraftCount <= 1 || seatsPerAircraft <= 0)
         {
             return 1;
         }
 
-        var carried = BestAvailableCarried(load.Route, load.PassengersCarried, context);
-        var needed = (int)Math.Min(int.MaxValue, (carried + seatsPerAircraft - 1) / seatsPerAircraft);
+        var expected = ExpectedRouteDemand(context, load.Route, load.PassengersCarried);
+        var needed = (int)Math.Min(int.MaxValue, (expected + seatsPerAircraft - 1) / seatsPerAircraft);
 
-        return Math.Clamp(needed, 1, ceiling);
+        return Math.Clamp(needed, 1, load.Route.AircraftCount);
     }
 
     /// <summary>
@@ -979,70 +1017,94 @@ public static class AiToolkit
     /// unit is delivered and shows up idle, a later quarter's own
     /// re-evaluation naturally proposes the swap via the idle-unit path,
     /// with no separate cross-quarter "intent" tracking needed.
+    ///
+    /// Swap-sizing follow-up (2026-11-25): the swap is sized to the
+    /// route's expected demand (SwapTargetCount), and so is the
+    /// acquisition. With at least that many unreserved idle units of the
+    /// new type on hand the swap happens now at that count; with fewer,
+    /// the shortfall is bought or leased in one order (1 action) and the
+    /// swap waits for delivery, when the idle-unit path sees enough units.
+    /// Aircraft of the type already on order (StrategyContext.OnOrder)
+    /// come off the shortfall, so a production line's wait never gets the
+    /// same aircraft ordered twice; when they cover it, nothing is ordered.
+    /// Buying several needs the comfortable cash for all of them, else they
+    /// are leased. allowLeaseOrBuy false (DistressStrategy) never acquires:
+    /// the swap uses whatever idle units are on hand, as many as needed.
     /// </summary>
     public static void TryProposeTypeSwap(
         StrategyContext context, RouteLoad load,
         (AircraftType Type, Money ProfitDelta, bool UsesIdleUnit, bool CanBuyOutright)? candidate,
-        List<QuarterOrder> orders, HashSet<int> reservedUnitIds, ref int spent)
+        List<QuarterOrder> orders, HashSet<int> reservedUnitIds, ref int spent, bool allowLeaseOrBuy = true)
     {
-        if (candidate is null)
+        // Every path - swap now, buy, or lease - costs exactly 1 action:
+        // the swap is the only one that touches the route this quarter,
+        // since both AircraftOrder and LeaseAircraftOrder deliver later,
+        // with the AdjustRouteOrder itself waiting for that delivery.
+        if (candidate is null || spent + 1 > context.ActionCap)
         {
             return;
         }
 
-        // Each path's own real cost is checked against the budget
-        // separately, not a shared "idle vs. everything else" figure -
-        // though all three cost exactly 1 action now: the idle-unit path
-        // (just AdjustRouteOrder) is the only one that touches the route
-        // this quarter, since both AircraftOrder and LeaseAircraftOrder
-        // deliver later, with the AdjustRouteOrder itself waiting for
-        // that future delivery either way.
-        if (candidate.Value.UsesIdleUnit)
+        var type = candidate.Value.Type;
+        var stops = SwapStops(load.Route, type)!.Value;
+        var target = SwapTargetCount(context, load, type, stops);
+        var idleUnits = context.OwnFleet.Idle
+            .Where(u => u.Type.Id == type.Id && !reservedUnitIds.Contains(u.Id))
+            .OrderBy(u => u.Id)
+            .ToList();
+
+        if (idleUnits.Count >= target || (idleUnits.Count > 0 && !allowLeaseOrBuy))
         {
-            if (spent + 1 > context.ActionCap)
-            {
-                return;
-            }
+            var count = Math.Min(target, idleUnits.Count);
 
-            var stops = SwapStops(load.Route, candidate.Value.Type)!.Value;
-            var count = SwapAircraftCount(context, load, candidate.Value.Type, stops, reservedUnitIds);
-            var idleUnits = context.OwnFleet.Idle.Where(u => u.Type.Id == candidate.Value.Type.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).Take(count);
-
-            foreach (var idleUnit in idleUnits)
+            foreach (var idleUnit in idleUnits.Take(count))
             {
                 reservedUnitIds.Add(idleUnit.Id);
             }
 
-            orders.Add(new AdjustRouteOrder(load.Route.Origin, load.Route.Destination, candidate.Value.Type, stops, count));
+            orders.Add(new AdjustRouteOrder(load.Route.Origin, load.Route.Destination, type, stops, count));
             spent += 1;
+            return;
         }
-        else if (candidate.Value.CanBuyOutright)
-        {
-            if (spent + 1 > context.ActionCap)
-            {
-                return;
-            }
 
-            orders.Add(new AircraftOrder(candidate.Value.Type, Quantity: 1));
-            spent += 1; // no AdjustRouteOrder yet - nothing to assign until delivery
-        }
-        else
-        {
-            if (spent + 1 > context.ActionCap)
-            {
-                return;
-            }
+        // Aircraft already on order count as on their way: wait for them
+        // rather than ordering the same need again (no action spent).
+        var shortfall = target - idleUnits.Count - context.OnOrder(type);
 
-            // Leasing resolves next quarter now (two-phase,
-            // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it alone, 1
-            // action, no AdjustRouteOrder yet (mirroring the CanBuyOutright
-            // branch above). Once delivered it shows up idle and a later
-            // quarter's own re-evaluation proposes the swap via the
-            // UsesIdleUnit branch above.
-            orders.Add(new LeaseAircraftOrder(candidate.Value.Type, Quantity: 1));
-            spent += 1; // no AdjustRouteOrder yet - nothing to assign until delivery
+        if (!allowLeaseOrBuy || shortfall <= 0)
+        {
+            return;
         }
+
+        var canBuyAll = candidate.Value.CanBuyOutright
+            && CanPurchase(context, type)
+            && (shortfall == 1 || (context.AvailableCash is not null && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(type) * shortfall)));
+
+        if (!canBuyAll && !CanLease(context, type))
+        {
+            return; // neither order would be accepted
+        }
+
+        // Leasing resolves next quarter (two-phase,
+        // docs/AIRCRAFT_ACQUISITION_ROADMAP.md), possibly only in part when
+        // the type's lease pool is contested; a later quarter's
+        // re-evaluation then leases the rest of the shortfall.
+        orders.Add(canBuyAll ? new AircraftOrder(type, Quantity: shortfall) : new LeaseAircraftOrder(type, Quantity: shortfall));
+        spent += 1; // no AdjustRouteOrder yet - nothing to assign until delivery
     }
+
+    /// <summary>
+    /// Can this airline buy <paramref name="type"/> new right now
+    /// (StrategyContext.PurchasableOrEraTypes)? A type out of production or
+    /// under a trade restriction can't be bought, though it may still be
+    /// leasable - an AircraftOrder for it is rejected by the engine.
+    /// </summary>
+    public static bool CanPurchase(StrategyContext context, AircraftType type) =>
+        context.PurchasableOrEraTypes.Any(t => t.Id == type.Id);
+
+    /// <summary>Can this airline lease <paramref name="type"/> right now (StrategyContext.LeasableOrEraTypes)?</summary>
+    public static bool CanLease(StrategyContext context, AircraftType type) =>
+        context.LeasableOrEraTypes.Any(t => t.Id == type.Id);
 
     /// <summary>M55 (proposed, tunable) — a route shrunk within this many quarters of context.QuarterNumber is excluded from being picked as "best performing" to grow. See RecentlyShrunkPairKeys.</summary>
     public const int GrowthCooldownQuarters = 2;
@@ -1500,16 +1562,8 @@ public static class AiToolkit
     {
         var pair = context.DemandModel.ForPair(route.Origin, route.Destination);
         var currentCarried = BestAvailableCarried(route, Math.Min(pair.PassengersPerQuarter, route.SeatsPerQuarter), context);
-        var pairKey = QuarterEngine.NormalizedPairKey(route.Origin, route.Destination);
-        var rivalPresence = context.RivalPresenceByPairKey?.GetValueOrDefault(pairKey) ?? 0;
         var addedSeats = (route with { AircraftCount = route.AircraftCount + 1 }).SeatsPerQuarter - route.SeatsPerQuarter;
-
-        var unmet = currentCarried < route.SeatsPerQuarter
-            ? 0
-            : context.LastQuarterTurnedAwayByRoute is { } turnedAway
-                ? turnedAway.GetValueOrDefault(pairKey) / (rivalPresence + 1)
-                : Math.Max(0, pair.PassengersPerQuarter / (rivalPresence + 1) - currentCarried);
-        var extraCarried = Math.Min(unmet, addedSeats);
+        var extraCarried = Math.Min(UnmetDemand(context, route, currentCarried), addedSeats);
 
         return FareCalculator.EstimatedProfit(route with { AircraftCount = 1 }, extraCarried, includeLeaseFee: requiresLease);
     }
@@ -1575,7 +1629,12 @@ public static class AiToolkit
             return;
         }
 
-        var toBuy = context.AvailableCash is null ? null : Best(growable.Where(r =>
+        // A type already on order is on its way: when it arrives idle, the
+        // idle-first pass above places it - ordering another for the same
+        // need would only double the order.
+        var acquirable = growable.Where(r => context.OnOrder(r.Aircraft) == 0).ToList();
+
+        var toBuy = context.AvailableCash is null ? null : Best(acquirable.Where(r =>
             (context.PurchasableTypes is null || context.PurchasableTypes.Contains(r.Aircraft))
             && FinancialState.CanAfford(context.AvailableCash.Value, r.Aircraft.Cost * cashComfortMultiplier)), requiresLease: false);
 
@@ -1587,7 +1646,7 @@ public static class AiToolkit
             return;
         }
 
-        var toLease = Best(growable.Where(r => context.LeasableTypes is null || context.LeasableTypes.Contains(r.Aircraft)), requiresLease: true);
+        var toLease = Best(acquirable.Where(r => context.LeasableTypes is null || context.LeasableTypes.Contains(r.Aircraft)), requiresLease: true);
 
         if (toLease is not null)
         {
@@ -2064,7 +2123,7 @@ public static class AiToolkit
                 if (enableProactiveTypeSwap && !recentlySwapped.Contains(QuarterEngine.NormalizedPairKey(load.Route.Origin, load.Route.Destination)))
                 {
                     var proactiveCandidate = EvaluateTypeSwapCandidate(context, load, reservedUnitIds, isReactive: false, allowTypeSwapLeaseOrBuy);
-                    TryProposeTypeSwap(context, load, proactiveCandidate, orders, reservedUnitIds, ref spent);
+                    TryProposeTypeSwap(context, load, proactiveCandidate, orders, reservedUnitIds, ref spent, allowTypeSwapLeaseOrBuy);
                 }
 
                 continue;
@@ -2111,7 +2170,7 @@ public static class AiToolkit
                 if (reactiveCandidate is not null)
                 {
                     var spentBeforeSwap = spent;
-                    TryProposeTypeSwap(context, load, reactiveCandidate, orders, reservedUnitIds, ref spent);
+                    TryProposeTypeSwap(context, load, reactiveCandidate, orders, reservedUnitIds, ref spent, allowTypeSwapLeaseOrBuy);
 
                     if (spent > spentBeforeSwap)
                     {

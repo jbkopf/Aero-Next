@@ -401,6 +401,7 @@ public static class FullGameRunner
                         QuarterNumber: q,
                         RouteHistoryByPair: routeHistoryByAirlineName[name],
                         IdleQuartersByUnitId: idleQuartersByAirlineName[name],
+                        AircraftOnOrderByTypeId: aircraftOrderBoard.OnOrderByTypeId(name),
                         InDistress: finances[name].InDistress,
                         RivalPresenceByPairKey: rivalPresenceByPairKey,
                         RivalPresenceByRegion: rivalPresenceByRegion,

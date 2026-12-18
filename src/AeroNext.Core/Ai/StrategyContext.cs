@@ -176,6 +176,15 @@ namespace AeroNext.Core.Ai;
 /// means the long-idle return/retire rule in
 /// AiToolkit.ApplyManagementToolkit never fires - the same permissive
 /// default every field here uses.
+///
+/// Orders-on-hand follow-up (2026-11-25): AircraftOnOrderByTypeId - how
+/// many aircraft of each type this airline has bought but not yet had
+/// delivered (AircraftOrderBoard.OnOrderByTypeId), so a strategy can count
+/// them as on their way instead of ordering the same need again every
+/// quarter a production line keeps it waiting. Only purchases: a lease
+/// request always resolves at the start of the next quarter, before any
+/// strategy decides. Null means no visibility - nothing counted as on
+/// order, as before. Read through OnOrder.
 /// </summary>
 public sealed record StrategyContext(
     IReadOnlyList<Route> CurrentRoutes,
@@ -205,8 +214,12 @@ public sealed record StrategyContext(
     IReadOnlyList<AircraftType>? LeasableTypes = null,
     IReadOnlyDictionary<(string OriginId, string DestinationId), long>? LastQuarterTurnedAwayByRoute = null,
     IReadOnlyDictionary<(string OriginId, string DestinationId), IReadOnlyList<Competition.PairOffer>>? LastQuarterRivalOffersByPair = null,
-    IReadOnlyDictionary<int, int>? IdleQuartersByUnitId = null)
+    IReadOnlyDictionary<int, int>? IdleQuartersByUnitId = null,
+    IReadOnlyDictionary<string, int>? AircraftOnOrderByTypeId = null)
 {
+    /// <summary>How many aircraft of <paramref name="type"/> this airline has on order and not yet delivered (0 without AircraftOnOrderByTypeId).</summary>
+    public int OnOrder(AircraftType type) => AircraftOnOrderByTypeId?.GetValueOrDefault(type.Id) ?? 0;
+
     /// <summary>Aircraft types this airline could newly purchase right now - PurchasableTypes when a real restricted list was computed, EraAvailableTypes otherwise.</summary>
     public IReadOnlyList<AircraftType> PurchasableOrEraTypes => PurchasableTypes ?? EraAvailableTypes;
 

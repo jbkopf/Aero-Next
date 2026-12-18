@@ -134,6 +134,22 @@ public class GrowExistingRouteTests
     }
 
     [Fact]
+    public void TypeAlreadyOnOrder_IsNotOrderedAgain()
+    {
+        // Same setup as BuysOnlyWhenNoIdleAircraftHasAProfitableRoute, but a
+        // Y is already on order: it arrives idle and grows home-far then, so
+        // nothing more is bought for it - and with no other full route,
+        // nothing at all.
+        var routes = new[] { new Route(Home, Thin, X, 1), new Route(Home, Far, Y, 1) };
+        var context = Context(routes, Fleet(routes, X)) with { AircraftOnOrderByTypeId = new Dictionary<string, int> { ["y"] = 1 } };
+
+        var (orders, spent) = Grow(context);
+
+        Assert.Empty(orders);
+        Assert.Equal(0, spent);
+    }
+
+    [Fact]
     public void LeasesWhenBuyingIsNotComfortablyAffordable()
     {
         var routes = new[] { new Route(Home, Near, X, 1) };

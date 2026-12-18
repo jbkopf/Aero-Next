@@ -417,6 +417,55 @@ public class DomesticProfitOptimizerStrategyTests
     }
 
     [Fact]
+    public void DecideOrders_NothingIdle_BestTypeAlreadyOnOrder_AcquiresNothingMore()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var cities = new[] { home, near };
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), cities, new[] { aircraft }, Region.NorthAmerica, cash: Money.FromDollars(3_000_000))
+            with { AircraftOnOrderByTypeId = new Dictionary<string, int> { ["t"] = 1 } };
+
+        var orders = Strategy.DecideOrders(context);
+
+        Assert.Empty(orders.OfType<AircraftOrder>());
+        Assert.Empty(orders.OfType<LeaseAircraftOrder>());
+    }
+
+    [Fact]
+    public void DecideOrders_NothingIdle_TypeLeasableButNotPurchasable_LeasesEvenWithCashToBuy()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), new[] { home, near }, new[] { aircraft }, Region.NorthAmerica, cash: Money.FromDollars(3_000_000))
+            with { PurchasableTypes = Array.Empty<AircraftType>() };
+
+        var orders = Strategy.DecideOrders(context);
+
+        Assert.Empty(orders.OfType<AircraftOrder>());
+        Assert.Equal("t", Assert.Single(orders.OfType<LeaseAircraftOrder>()).Type.Id);
+    }
+
+    [Fact]
+    public void DecideOrders_NothingIdle_TypePurchasableButNotLeasable_CashNotComfortable_AcquiresNothing()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), new[] { home, near }, new[] { aircraft }, Region.NorthAmerica)
+            with { LeasableTypes = Array.Empty<AircraftType>() };
+
+        var orders = Strategy.DecideOrders(context);
+
+        Assert.Empty(orders.OfType<AircraftOrder>());
+        Assert.Empty(orders.OfType<LeaseAircraftOrder>());
+    }
+
+    [Fact]
     public void DecideOrders_NothingIdle_CashNotComfortable_LeasesInstead()
     {
         var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);

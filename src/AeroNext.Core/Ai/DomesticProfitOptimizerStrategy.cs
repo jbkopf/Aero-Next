@@ -209,13 +209,22 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
                     ? (Origin: newOrigin, Destination: newDestination)
                     : ((City Origin, City Destination)?)null;
 
+                // One already on order arrives idle and the idle-first
+                // branch above opens a pair with it - don't order another.
+                if (bestOrdered is not null && context.OnOrder(bestOrdered.Value.Aircraft) > 0)
+                {
+                    oriented = null;
+                }
+
                 if (bestOrdered is not null && oriented is not null && context.AvailableCash is not null
+                    && AiToolkit.CanPurchase(context, bestOrdered.Value.Aircraft)
                     && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(bestOrdered.Value.Aircraft)))
                 {
                     orders.Add(new AircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1));
                     spent += 1;
                 }
-                else if (bestOrdered is not null && oriented is not null && spent + 1 <= context.ActionCap)
+                else if (bestOrdered is not null && oriented is not null && spent + 1 <= context.ActionCap
+                    && AiToolkit.CanLease(context, bestOrdered.Value.Aircraft))
                 {
                     // Leasing resolves next quarter now (two-phase,
                     // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it

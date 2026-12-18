@@ -34,6 +34,28 @@ public class AircraftOrderResolverTests
     }
 
     [Fact]
+    public void OnOrderByTypeId_SumsOneAirlinesUndeliveredOrdersPerType()
+    {
+        var a = MakeAirline("A");
+        var b = MakeAirline("B");
+        var other = Type with { Id = "727" };
+        var board = AircraftOrderBoard.Empty;
+        board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(Type, Quantity: 2), currentQuarter: 1);
+        board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(Type, Quantity: 3), currentQuarter: 2);
+        board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(other, Quantity: 1), currentQuarter: 2);
+        board = AircraftOrderResolver.Submit(board, b, new AircraftOrder(Type, Quantity: 7), currentQuarter: 1);
+
+        // Quarter 2 ships 1 of A's first 707 order (rate 1), leaving 1 + 3.
+        (board, _) = AircraftOrderResolver.ResolveQuarter(board, currentQuarter: 2);
+
+        var onOrder = board.OnOrderByTypeId("A");
+        Assert.Equal(2, onOrder.Count);
+        Assert.Equal(4, onOrder["707"]);
+        Assert.Equal(1, onOrder["727"]);
+        Assert.Empty(board.OnOrderByTypeId("C"));
+    }
+
+    [Fact]
     public void ResolveQuarter_OrderPlacedThisQuarter_DoesNotDeliverThisQuarter()
     {
         var a = MakeAirline("A");

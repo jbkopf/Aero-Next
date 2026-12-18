@@ -202,13 +202,22 @@ public sealed class RapidExpansionStrategy : IAiStrategy
                     ? (Origin: newOrigin, Destination: newDestination)
                     : ((City Origin, City Destination)?)null;
 
+                // One already on order arrives idle and the idle-fleet path
+                // above opens a pair with it - don't order another.
+                if (bestAircraft is not null && context.OnOrder(bestAircraft) > 0)
+                {
+                    oriented = null;
+                }
+
                 if (bestAircraft is not null && oriented is not null
+                    && AiToolkit.CanPurchase(context, bestAircraft)
                     && context.AvailableCash is not null && FinancialState.CanAfford(context.AvailableCash.Value, ComfortableOrderCost(bestAircraft)))
                 {
                     orders.Add(new AircraftOrder(bestAircraft, Quantity: 1));
                     spent += 1;
                 }
-                else if (bestAircraft is not null && oriented is not null && spent + 1 <= context.ActionCap)
+                else if (bestAircraft is not null && oriented is not null && spent + 1 <= context.ActionCap
+                    && AiToolkit.CanLease(context, bestAircraft))
                 {
                     // Leasing resolves next quarter now (two-phase,
                     // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it

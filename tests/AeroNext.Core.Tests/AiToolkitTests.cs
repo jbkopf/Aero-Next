@@ -585,11 +585,18 @@ public class AiToolkitTests
         Assert.Equal(1, Assert.Single(after.OfType<RetireAircraftOrder>()).UnitId);
     }
 
-    // --- SwapAircraftCount / TryProposeTypeSwap keeping several aircraft (swap-keeps-count) ---
+    // --- SwapTargetCount / TryProposeTypeSwap sized to expected demand (swap-keeps-count, swap sizing) ---
 
-    private static readonly AircraftType SwapTarget = Aircraft with { Id = "swp", Seats = 200 };
+    private static readonly AircraftType SwapTarget = Aircraft with { Id = "swp", Seats = 200, Cost = Money.FromDollars(1_000_000) };
 
-    private static (StrategyContext Context, RouteLoad Load, long SeatsPerNewAircraft) SwapSetup(int routeCount, int idleNew, double carriedInNewAircraft)
+    /// <summary>
+    /// A route of routeCount old aircraft that carried carriedInNewAircraft
+    /// new aircraft' worth last quarter, with idleNew idle units of
+    /// SwapTarget. turnedAway is last quarter's turned-away record for the
+    /// pair (none by default - an empty record, not a missing one).
+    /// </summary>
+    private static (StrategyContext Context, RouteLoad Load, long SeatsPerNewAircraft) SwapSetup(
+        int routeCount, int idleNew, double carriedInNewAircraft, long turnedAway = 0, int rivals = 0, Money? cash = null)
     {
         var a = MakeCity("a", Region.NorthAmerica, 0, 0, 50);
         var b = MakeCity("b", Region.NorthAmerica, 1, 1, 50);
@@ -597,57 +604,231 @@ public class AiToolkitTests
         var seatsPerNew = new Route(a, b, SwapTarget, AircraftCount: 1).SeatsPerQuarter;
         var carried = (long)(seatsPerNew * carriedInNewAircraft);
         var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, SwapTarget, quantity: idleNew, FleetOwnershipMode.Owned);
-        var context = MakeContext(new[] { a, b }, a, routes: new[] { route }, fleet: fleet);
+        var pairKey = QuarterEngine.NormalizedPairKey(a, b);
+        var context = MakeContext(new[] { a, b }, a, routes: new[] { route }, fleet: fleet, availableCash: cash, eraTypes: new[] { Aircraft, SwapTarget }) with
+        {
+            LastQuarterTurnedAwayByRoute = new System.Collections.Generic.Dictionary<(string, string), long> { [pairKey] = turnedAway },
+            RivalPresenceByPairKey = new System.Collections.Generic.Dictionary<(string, string), int> { [pairKey] = rivals },
+        };
         return (context, new RouteLoad(route, DemandPassengers: carried, SeatsPerQuarter: route.SeatsPerQuarter, PassengersCarried: carried), seatsPerNew);
     }
 
     [Theory]
-    [InlineData(4, 5, 2.5, 3)] // enough new aircraft for the traffic, rounded up
-    [InlineData(4, 5, 2.0, 2)] // exactly two aircraft' worth
-    [InlineData(4, 5, 9.0, 4)] // never more than the route flies now
-    [InlineData(4, 2, 9.0, 2)] // never more than the idle units on hand
-    [InlineData(4, 5, 0.1, 1)] // a thin route still keeps 1
-    [InlineData(1, 5, 9.0, 1)] // a single-aircraft route stays at 1
-    public void SwapAircraftCount_SizesToCarriedTraffic_WithinTheEngineLimits(int routeCount, int idleNew, double carriedInNewAircraft, int expected)
+    [InlineData(4, 2.5, 3)] // enough new aircraft for the traffic, rounded up
+    [InlineData(4, 2.0, 2)] // exactly two aircraft' worth
+    [InlineData(4, 9.0, 4)] // never more than the route flies now
+    [InlineData(4, 0.1, 1)] // a thin route still keeps 1
+    [InlineData(1, 9.0, 1)] // a single-aircraft route stays at 1
+    public void SwapTargetCount_SizesToCarriedTraffic_WithinTheEngineLimit(int routeCount, double carriedInNewAircraft, int expected)
     {
-        var (context, load, _) = SwapSetup(routeCount, idleNew, carriedInNewAircraft);
+        var (context, load, _) = SwapSetup(routeCount, idleNew: 0, carriedInNewAircraft);
 
-        Assert.Equal(expected, AiToolkit.SwapAircraftCount(context, load, SwapTarget, StopList.Empty, new System.Collections.Generic.HashSet<int>()));
+        Assert.Equal(expected, AiToolkit.SwapTargetCount(context, load, SwapTarget, StopList.Empty));
     }
 
     [Fact]
-    public void SwapAircraftCount_ReservedUnitsDontCount()
+    public void SwapTargetCount_FullRoute_CountsTurnedAwayPassengers_SplitWithRivals()
     {
-        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 3, carriedInNewAircraft: 9.0);
+        // A full route that turned away two new aircraft' worth, shared
+        // with one rival, expects one more new aircraft' worth.
+        var (full, load, seatsPerNew) = SwapSetup(routeCount: 20, idleNew: 0, carriedInNewAircraft: 0);
+        var fullLoad = load with { PassengersCarried = load.Route.SeatsPerQuarter };
+        var (turningAway, _, _) = SwapSetup(routeCount: 20, idleNew: 0, carriedInNewAircraft: 0, turnedAway: 2 * seatsPerNew, rivals: 1);
 
-        Assert.Equal(2, AiToolkit.SwapAircraftCount(context, load, SwapTarget, StopList.Empty, new System.Collections.Generic.HashSet<int> { 1 }));
+        Assert.Equal(
+            AiToolkit.SwapTargetCount(full, fullLoad, SwapTarget, StopList.Empty) + 1,
+            AiToolkit.SwapTargetCount(turningAway, fullLoad, SwapTarget, StopList.Empty));
+        Assert.Equal(load.Route.SeatsPerQuarter + seatsPerNew, AiToolkit.ExpectedRouteDemand(turningAway, load.Route, load.Route.SeatsPerQuarter));
     }
 
     [Fact]
-    public void SwapAircraftCount_UsesRealCarriedWhenAvailable()
+    public void ExpectedRouteDemand_RouteWithEmptySeats_IgnoresTurnedAway()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 20, idleNew: 0, carriedInNewAircraft: 1.0, turnedAway: 5 * 200);
+
+        Assert.True(load.PassengersCarried < load.Route.SeatsPerQuarter);
+        Assert.Equal(load.PassengersCarried, AiToolkit.ExpectedRouteDemand(context, load.Route, load.PassengersCarried));
+    }
+
+    [Fact]
+    public void SwapTargetCount_UsesRealCarriedWhenAvailable()
     {
         // The solo estimate says 3 aircraft' worth; last quarter's real
         // (contested) figure says 1 - the real figure wins.
         var (context, load, seatsPerNew) = SwapSetup(routeCount: 4, idleNew: 5, carriedInNewAircraft: 3.0);
         var real = new System.Collections.Generic.Dictionary<(string, string), long> { [QuarterEngine.NormalizedPairKey(load.Route.Origin, load.Route.Destination)] = seatsPerNew / 2 };
 
-        Assert.Equal(1, AiToolkit.SwapAircraftCount(context with { LastQuarterSeatsCarriedByRoute = real }, load, SwapTarget, StopList.Empty, new System.Collections.Generic.HashSet<int>()));
+        Assert.Equal(1, AiToolkit.SwapTargetCount(context with { LastQuarterSeatsCarriedByRoute = real }, load, SwapTarget, StopList.Empty));
     }
 
-    [Fact]
-    public void TryProposeTypeSwap_IdleUnits_OrdersTheSizedCountAndReservesThatManyUnits()
+    private static (System.Collections.Generic.List<QuarterOrder> Orders, System.Collections.Generic.HashSet<int> Reserved, int Spent) ProposeSwap(
+        StrategyContext context, RouteLoad load, bool canBuyOutright = false, bool allowLeaseOrBuy = true)
     {
-        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 5, carriedInNewAircraft: 2.5);
         var orders = new System.Collections.Generic.List<QuarterOrder>();
         var reserved = new System.Collections.Generic.HashSet<int>();
         var spent = 0;
+        AiToolkit.TryProposeTypeSwap(context, load, (SwapTarget, Money.FromDollars(50_000), UsesIdleUnit: context.OwnFleet.Idle.Any(), CanBuyOutright: canBuyOutright), orders, reserved, ref spent, allowLeaseOrBuy);
+        return (orders, reserved, spent);
+    }
 
-        AiToolkit.TryProposeTypeSwap(context, load, (SwapTarget, Money.FromDollars(50_000), UsesIdleUnit: true, CanBuyOutright: false), orders, reserved, ref spent);
+    [Fact]
+    public void TryProposeTypeSwap_EnoughIdleUnits_SwapsTheSizedCountAndReservesThatManyUnits()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 5, carriedInNewAircraft: 2.5);
+
+        var (orders, reserved, spent) = ProposeSwap(context, load);
 
         var swap = Assert.IsType<AdjustRouteOrder>(Assert.Single(orders));
         Assert.Equal(3, swap.AircraftCount);
         Assert.Equal(new[] { 1, 2, 3 }, reserved.OrderBy(id => id));
         Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_TooFewIdleUnits_LeasesTheShortfall_SwapWaits()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
+
+        var (orders, reserved, spent) = ProposeSwap(context, load);
+
+        var lease = Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders));
+        Assert.Equal(SwapTarget, lease.Type);
+        Assert.Equal(2, lease.Quantity);
+        Assert.Empty(reserved);
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_NoIdleUnits_BuysTheWholeTargetWhenCashCoversAll()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 0, carriedInNewAircraft: 2.5, cash: SwapTarget.Cost * 3 * 3);
+
+        var (orders, _, spent) = ProposeSwap(context, load, canBuyOutright: true);
+
+        var buy = Assert.IsType<AircraftOrder>(Assert.Single(orders));
+        Assert.Equal(3, buy.Quantity);
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_CashCoversOneButNotTheShortfall_Leases()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 0, carriedInNewAircraft: 2.5, cash: SwapTarget.Cost * 3);
+
+        var (orders, _, _) = ProposeSwap(context, load, canBuyOutright: true);
+
+        Assert.Equal(3, Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders)).Quantity);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_CanBuyOutrightWithoutKnownCash_BuysOnlyASingleShortfall()
+    {
+        // CanBuyOutright already vouches for one aircraft; a bigger
+        // shortfall needs real cash to check, so without it - lease.
+        var (one, oneLoad, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.0);
+        var (three, threeLoad, _) = SwapSetup(routeCount: 4, idleNew: 0, carriedInNewAircraft: 2.5);
+
+        Assert.Equal(1, Assert.IsType<AircraftOrder>(Assert.Single(ProposeSwap(one, oneLoad, canBuyOutright: true).Orders)).Quantity);
+        Assert.IsType<LeaseAircraftOrder>(Assert.Single(ProposeSwap(three, threeLoad, canBuyOutright: true).Orders));
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_NoAcquiring_SwapsWithTheIdleUnitsOnHand()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 2, carriedInNewAircraft: 2.5);
+
+        var (orders, reserved, spent) = ProposeSwap(context, load, allowLeaseOrBuy: false);
+
+        Assert.Equal(2, Assert.IsType<AdjustRouteOrder>(Assert.Single(orders)).AircraftCount);
+        Assert.Equal(new[] { 1, 2 }, reserved.OrderBy(id => id));
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_AircraftOnOrder_ComeOffTheShortfall()
+    {
+        // Target 3, 1 idle, 1 already on order: only 1 more is ordered.
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
+        var onOrder = context with { AircraftOnOrderByTypeId = new System.Collections.Generic.Dictionary<string, int> { [SwapTarget.Id] = 1 } };
+
+        var (orders, reserved, spent) = ProposeSwap(onOrder, load);
+
+        Assert.Equal(1, Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders)).Quantity);
+        Assert.Empty(reserved);
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_AircraftOnOrderCoverTheShortfall_WaitsWithoutSpendingAnAction()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
+        var onOrder = context with { AircraftOnOrderByTypeId = new System.Collections.Generic.Dictionary<string, int> { [SwapTarget.Id] = 2, ["other"] = 9 } };
+
+        var (orders, reserved, spent) = ProposeSwap(onOrder, load, canBuyOutright: true);
+
+        Assert.Empty(orders);
+        Assert.Empty(reserved);
+        Assert.Equal(0, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_TypeOutOfProductionButLeasable_LeasesEvenWithCashToBuy()
+    {
+        // An AircraftOrder for a type that can't be bought is rejected by
+        // the engine - and re-proposed every quarter, burning an action.
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 0, carriedInNewAircraft: 2.5, cash: SwapTarget.Cost * 100);
+        var leaseOnly = context with { PurchasableTypes = new[] { Aircraft }, LeasableTypes = new[] { SwapTarget } };
+
+        var (orders, _, spent) = ProposeSwap(leaseOnly, load, canBuyOutright: true);
+
+        Assert.Equal(3, Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders)).Quantity);
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_TypeNeitherBuyableNorLeasable_NoOp()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 0, carriedInNewAircraft: 2.5, cash: SwapTarget.Cost * 100);
+        var neither = context with { PurchasableTypes = new[] { Aircraft }, LeasableTypes = new[] { Aircraft } };
+
+        var (orders, _, spent) = ProposeSwap(neither, load, canBuyOutright: true);
+
+        Assert.Empty(orders);
+        Assert.Equal(0, spent);
+    }
+
+    [Fact]
+    public void CanPurchase_CanLease_ReadTheRestrictedListsOrFallBackToEraTypes()
+    {
+        var (context, _, _) = SwapSetup(routeCount: 1, idleNew: 0, carriedInNewAircraft: 1);
+        var restricted = context with { PurchasableTypes = new[] { SwapTarget }, LeasableTypes = Array.Empty<AircraftType>() };
+
+        Assert.True(AiToolkit.CanPurchase(context, SwapTarget)); // era types: Aircraft and SwapTarget
+        Assert.False(AiToolkit.CanPurchase(context, BigAircraft));
+        Assert.True(AiToolkit.CanPurchase(restricted, SwapTarget));
+        Assert.False(AiToolkit.CanLease(restricted, SwapTarget));
+    }
+
+    [Fact]
+    public void OnOrder_CountsOnlyTheAskedType_ZeroWithoutTheRecord()
+    {
+        var (context, _, _) = SwapSetup(routeCount: 1, idleNew: 0, carriedInNewAircraft: 1);
+        var onOrder = context with { AircraftOnOrderByTypeId = new System.Collections.Generic.Dictionary<string, int> { [SwapTarget.Id] = 2 } };
+
+        Assert.Equal(0, context.OnOrder(SwapTarget));
+        Assert.Equal(2, onOrder.OnOrder(SwapTarget));
+        Assert.Equal(0, onOrder.OnOrder(Aircraft));
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_NoAcquiring_NoIdleUnits_NoOp()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 0, carriedInNewAircraft: 2.5);
+
+        var (orders, _, spent) = ProposeSwap(context, load, canBuyOutright: true, allowLeaseOrBuy: false);
+
+        Assert.Empty(orders);
+        Assert.Equal(0, spent);
     }
 
     // --- RecentlyShrunkPairKeys / RecentlyClosedPairKeys (M55) ---
@@ -1539,7 +1720,8 @@ public class AiToolkitTests
         var a = MakeCity("a", Region.NorthAmerica, 0, 0, 50);
         var b = MakeCity("b", Region.NorthAmerica, 1, 1, 50);
         var route = new Route(a, b, BigAircraft, AircraftCount: 3);
-        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, quantity: 1, FleetOwnershipMode.Owned);
+        // Enough idle units for any demand-sized swap (at most the route's 3).
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, quantity: 3, FleetOwnershipMode.Owned);
         var context = MakeContext(new[] { a, b }, a, routes: new[] { route }, eraTypes: new[] { BigAircraft, Aircraft }, fleet: fleet);
         var orders = new System.Collections.Generic.List<QuarterOrder>();
 
@@ -1547,7 +1729,7 @@ public class AiToolkitTests
 
         var adjust = Assert.Single(orders.OfType<AdjustRouteOrder>());
         Assert.Equal(Aircraft, adjust.AircraftType);
-        Assert.Empty(orders.OfType<CloseRouteOrder>()); // the swap already collapses to 1 - shrink is redundant, skipped
+        Assert.Empty(orders.OfType<CloseRouteOrder>()); // the swap already resizes the route - shrink is redundant, skipped
         Assert.Empty(orders.OfType<SetFareOrder>()); // let the new type play out with real data next quarter
     }
 
@@ -2065,6 +2247,23 @@ public class AiToolkitTests
         Assert.Equal(3, blockedSpent);
         Assert.IsType<LeaseAircraftOrder>(Assert.Single(allowedOrders));
         Assert.Equal(3, allowedSpent);
+    }
+
+    [Fact]
+    public void TryProposeCandidate_TypeAlreadyOnOrder_LeasesNothing()
+    {
+        // The aircraft on order arrives idle and opens the pair then.
+        var home = MakeCity("h", Region.NorthAmerica, 0, 0, 100);
+        var other = MakeCity("o", Region.NorthAmerica, 1, 1, 100);
+        var context = MakeContext(new[] { home, other }, home, actionCap: 3) with { AircraftOnOrderByTypeId = new Dictionary<string, int> { [Aircraft.Id] = 1 } };
+        (PairDemand, AircraftType, Money, bool)? best = (new PairDemand(home, other, 150, 1_000), Aircraft, Money.FromDollars(1), false);
+        var orders = new List<QuarterOrder>();
+        var spent = 0;
+
+        AiToolkit.TryProposeCandidate(context, best, new HashSet<string> { home.Id }, orders, new HashSet<int>(), new Dictionary<string, int>(), new Dictionary<string, int>(), ref spent);
+
+        Assert.Empty(orders);
+        Assert.Equal(0, spent);
     }
 
     [Fact]

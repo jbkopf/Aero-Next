@@ -387,6 +387,55 @@ public class RapidExpansionStrategyTests
     }
 
     [Fact]
+    public void DecideOrders_NewPair_NothingIdle_BestTypeAlreadyOnOrder_AcquiresNothingMore()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var cities = new[] { home, near };
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), cities, new[] { aircraft }, Region.NorthAmerica, cash: Money.FromDollars(2_000_000))
+            with { AircraftOnOrderByTypeId = new Dictionary<string, int> { ["t"] = 1 } };
+
+        var orders = Strategy.DecideOrders(context);
+
+        Assert.Empty(orders.OfType<AircraftOrder>());
+        Assert.Empty(orders.OfType<LeaseAircraftOrder>());
+    }
+
+    [Fact]
+    public void DecideOrders_NewPair_NothingIdle_TypeLeasableButNotPurchasable_LeasesEvenWithCashToBuy()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), new[] { home, near }, new[] { aircraft }, Region.NorthAmerica, cash: Money.FromDollars(2_000_000))
+            with { PurchasableTypes = Array.Empty<AircraftType>() };
+
+        var orders = Strategy.DecideOrders(context);
+
+        Assert.Empty(orders.OfType<AircraftOrder>());
+        Assert.Equal("t", Assert.Single(orders.OfType<LeaseAircraftOrder>()).Type.Id);
+    }
+
+    [Fact]
+    public void DecideOrders_NewPair_NothingIdle_TypePurchasableButNotLeasable_CashNotComfortable_AcquiresNothing()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), new[] { home, near }, new[] { aircraft }, Region.NorthAmerica)
+            with { LeasableTypes = Array.Empty<AircraftType>() };
+
+        var orders = Strategy.DecideOrders(context);
+
+        Assert.Empty(orders.OfType<AircraftOrder>());
+        Assert.Empty(orders.OfType<LeaseAircraftOrder>());
+    }
+
+    [Fact]
     public void DecideOrders_NewPair_NothingIdle_AcquiresTheBestFittingType_NotTheLongestRange()
     {
         // "longhaul" has the longest range but 100,000 seats - wildly oversized
