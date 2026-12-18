@@ -1,5 +1,6 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Finance;
+using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
 using AeroNext.Core.World;
 
@@ -162,6 +163,10 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
         var spent = 0;
         var validOriginCityIds = AiToolkit.ValidOriginCityIds(context);
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent, AiToolkit.HomeRegionOnly(context));
+
         var domesticRouteCount = context.CurrentRoutes
             .Count(r => r.Origin.Region == context.HomeRegion && r.Destination.Region == context.HomeRegion);
 
@@ -208,10 +213,11 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
                 var oriented = bestOrdered is not null && AiToolkit.TryOrientFromValidOrigin(bestOrdered.Value.Pair, validOriginCityIds, out var newOrigin, out var newDestination)
                     ? (Origin: newOrigin, Destination: newDestination)
                     : ((City Origin, City Destination)?)null;
+                var purpose = oriented is null ? null : new AircraftPurpose(AircraftPurposeKind.NewRoute, oriented.Value.Origin, oriented.Value.Destination);
 
-                // One already on order arrives idle and the idle-first
-                // branch above opens a pair with it - don't order another.
-                if (bestOrdered is not null && context.OnOrder(bestOrdered.Value.Aircraft) > 0)
+                // One already on order for this pair opens it when it
+                // arrives (AiToolkit.ActOnOrderReasons) - don't order another.
+                if (purpose is not null && context.InHandOrOnOrderFor(purpose) > 0)
                 {
                     oriented = null;
                 }
@@ -220,7 +226,7 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
                     && AiToolkit.CanPurchase(context, bestOrdered.Value.Aircraft)
                     && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(bestOrdered.Value.Aircraft)))
                 {
-                    orders.Add(new AircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1));
+                    orders.Add(new AircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1, purpose));
                     spent += 1;
                 }
                 else if (bestOrdered is not null && oriented is not null && spent + 1 <= context.ActionCap
@@ -231,7 +237,7 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
                     // alone, 1 action, no paired RouteOrder yet. Once
                     // delivered it shows up idle and a later quarter's own
                     // re-evaluation opens the pair.
-                    orders.Add(new LeaseAircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1));
+                    orders.Add(new LeaseAircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1, purpose));
                     spent += 1;
                 }
             }

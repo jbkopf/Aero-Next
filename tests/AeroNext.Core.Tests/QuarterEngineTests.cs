@@ -2606,4 +2606,58 @@ public class QuarterEngineTests
     }
 
     private static string RouteKeyStringForTests(City origin, City destination) => $"{origin.Id}-{destination.Id}";
+
+    // --- Order reasons: which idle units a route takes (AircraftPurpose) ---
+
+    private static AirlineFleet FleetWithReasons(City a, City b, City c)
+    {
+        // Units 1-4, all idle: 1 for another route, 2 for no reason, 3 for
+        // a-b (given the other way round), 4 for no reason.
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, 1, FleetOwnershipMode.Owned, new AircraftPurpose(AircraftPurposeKind.NewRoute, a, c));
+        fleet = FleetLedger.ApplyDelivery(fleet, Aircraft, 1, FleetOwnershipMode.Owned);
+        fleet = FleetLedger.ApplyDelivery(fleet, Aircraft, 1, FleetOwnershipMode.Leased, new AircraftPurpose(AircraftPurposeKind.NewRoute, b, a));
+        return FleetLedger.ApplyDelivery(fleet, Aircraft, 1, FleetOwnershipMode.Owned);
+    }
+
+    [Fact]
+    public void IdleUnitsForRoute_ThisRoutesUnitsFirst_ThenUnreasoned_ThenOtherRoutes()
+    {
+        var (a, b, c) = (MakeCity("a", 0, 0, 50), MakeCity("b", 1, 1, 50), MakeCity("c", 2, 2, 50));
+
+        var order = QuarterEngine.IdleUnitsForRoute(FleetWithReasons(a, b, c), Aircraft, a, b).Select(u => u.Id);
+
+        Assert.Equal(new[] { 3, 2, 4, 1 }, order);
+        Assert.Empty(QuarterEngine.IdleUnitsForRoute(FleetWithReasons(a, b, c), OtherAircraft, a, b));
+    }
+
+    [Fact]
+    public void RunQuarter_RouteOrder_TakesTheUnitOrderedForIt_AndClearsItsReason()
+    {
+        var demandModel = new GravityDemandModel();
+        var (a, b, c) = (MakeCity("a", 0, 0, 50), MakeCity("b", 1, 1, 50), MakeCity("c", 2, 2, 50));
+
+        var result = QuarterEngine.RunQuarter(2, Array.Empty<Route>(), QuarterEngine.BaseActionCap, new[] { new RouteOrder(a, b, Aircraft) }, new[] { a, b, c }, demandModel, FleetWithReasons(a, b, c));
+
+        var placed = result.UpdatedFleet!.Units.Single(u => u.AssignedRouteKey is not null);
+        Assert.Equal(3, placed.Id);
+        Assert.Null(placed.Purpose);
+        Assert.NotNull(result.UpdatedFleet.Units.Single(u => u.Id == 1).Purpose); // the other route's unit keeps its reason
+    }
+
+    [Fact]
+    public void RunQuarter_AdjustRouteOrder_TakesUnitsOrderedForThisRouteBeforeOthers()
+    {
+        var demandModel = new GravityDemandModel();
+        var (a, b, c) = (MakeCity("a", 0, 0, 50), MakeCity("b", 1, 1, 50), MakeCity("c", 2, 2, 50));
+        var withOld = FleetLedger.ApplyDelivery(AirlineFleet.Empty, OtherAircraft, quantity: 2, FleetOwnershipMode.Owned);
+        withOld = FleetLedger.Assign(FleetLedger.Assign(withOld, 1, "a-b"), 2, "a-b");
+        var fleet = FleetLedger.ApplyDelivery(withOld, Aircraft, 1, FleetOwnershipMode.Owned, new AircraftPurpose(AircraftPurposeKind.TypeSwap, a, c));
+        fleet = FleetLedger.ApplyDelivery(fleet, Aircraft, 2, FleetOwnershipMode.Owned, new AircraftPurpose(AircraftPurposeKind.TypeSwap, a, b));
+        var existing = new[] { new Route(a, b, OtherAircraft, AircraftCount: 2) };
+
+        var result = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { new AdjustRouteOrder(a, b, Aircraft, AircraftCount: 2) }, new[] { a, b, c }, demandModel, fleet);
+
+        Assert.Equal(new[] { 4, 5 }, result.UpdatedFleet!.Units.Where(u => u.AssignedRouteKey == "a-b").Select(u => u.Id).OrderBy(id => id));
+        Assert.NotNull(result.UpdatedFleet.Units.Single(u => u.Id == 3).Purpose);
+    }
 }

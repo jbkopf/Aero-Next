@@ -417,7 +417,7 @@ public class DomesticProfitOptimizerStrategyTests
     }
 
     [Fact]
-    public void DecideOrders_NothingIdle_BestTypeAlreadyOnOrder_AcquiresNothingMore()
+    public void DecideOrders_NothingIdle_BestPairAlreadyOnOrder_AcquiresNothingMore()
     {
         var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
         var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
@@ -425,13 +425,35 @@ public class DomesticProfitOptimizerStrategyTests
         var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
 
         var context = MakeContext(Array.Empty<Route>(), cities, new[] { aircraft }, Region.NorthAmerica, cash: Money.FromDollars(3_000_000))
-            with { AircraftOnOrderByTypeId = new Dictionary<string, int> { ["t"] = 1 } };
+            with { AircraftOnOrder = OnOrder(aircraft, new AircraftPurpose(AircraftPurposeKind.NewRoute, near, home)) };
 
         var orders = Strategy.DecideOrders(context);
 
         Assert.Empty(orders.OfType<AircraftOrder>());
         Assert.Empty(orders.OfType<LeaseAircraftOrder>());
     }
+
+    [Fact]
+    public void DecideOrders_NothingIdle_TypeOnOrderForAnotherPair_AcquiresNothingMore_StillAcquiresForThisPair()
+    {
+        var home = MakeCity("home", Region.NorthAmerica, 0, 0, 100);
+        var near = MakeCity("near", Region.NorthAmerica, 1, 1, 90);
+        var elsewhere = MakeCity("else", Region.NorthAmerica, 5, 5, 90);
+        var cities = new[] { home, near };
+        var aircraft = new AircraftType("t", "Test", Seats: 10, Cost: Money.FromDollars(1_000_000));
+
+        var context = MakeContext(Array.Empty<Route>(), cities, new[] { aircraft }, Region.NorthAmerica, cash: Money.FromDollars(3_000_000))
+            with { AircraftOnOrder = OnOrder(aircraft, new AircraftPurpose(AircraftPurposeKind.NewRoute, home, elsewhere)) };
+
+        var orders = Strategy.DecideOrders(context);
+
+        var acquisition = orders.Single(o => o is AircraftOrder or LeaseAircraftOrder);
+        var purpose = acquisition is AircraftOrder bought ? bought.Purpose : ((LeaseAircraftOrder)acquisition).Purpose;
+        Assert.True(purpose!.IsSameAs(new AircraftPurpose(AircraftPurposeKind.NewRoute, home, near)));
+    }
+
+    private static IReadOnlyList<PendingAircraftOrder> OnOrder(AircraftType type, AircraftPurpose purpose) =>
+        new[] { new PendingAircraftOrder(new Airline("self", Array.Empty<Route>()), type, 1, OrderedQuarter: 1, purpose) };
 
     [Fact]
     public void DecideOrders_NothingIdle_TypeLeasableButNotPurchasable_LeasesEvenWithCashToBuy()

@@ -231,7 +231,7 @@ public static class FullGameRunner
             (leaseRequestBoard, leaseDeliveries) = LeaseAllocationResolver.ResolveQuarter(leaseRequestBoard, q, year, leaseAllocationRng);
             foreach (var leaseDelivery in leaseDeliveries)
             {
-                fleets[leaseDelivery.Airline.Name] = FleetLedger.ApplyDelivery(fleets[leaseDelivery.Airline.Name], leaseDelivery.Type, leaseDelivery.Quantity, FleetOwnershipMode.Leased);
+                fleets[leaseDelivery.Airline.Name] = FleetLedger.ApplyDelivery(fleets[leaseDelivery.Airline.Name], leaseDelivery.Type, leaseDelivery.Quantity, FleetOwnershipMode.Leased, leaseDelivery.Purpose);
                 finances[leaseDelivery.Airline.Name] = finances[leaseDelivery.Airline.Name] with { CashBalance = finances[leaseDelivery.Airline.Name].CashBalance - leaseDelivery.UpfrontCost };
             }
 
@@ -401,7 +401,7 @@ public static class FullGameRunner
                         QuarterNumber: q,
                         RouteHistoryByPair: routeHistoryByAirlineName[name],
                         IdleQuartersByUnitId: idleQuartersByAirlineName[name],
-                        AircraftOnOrderByTypeId: aircraftOrderBoard.OnOrderByTypeId(name),
+                        AircraftOnOrder: aircraftOrderBoard.OrdersOf(name),
                         InDistress: finances[name].InDistress,
                         RivalPresenceByPairKey: rivalPresenceByPairKey,
                         RivalPresenceByRegion: rivalPresenceByRegion,

@@ -10,4 +10,4 @@ namespace AeroNext.Core.Fleet;
 /// partial remainder forward — LeaseAllocationResolver.ResolveQuarter
 /// always fully drains the board it's given.
 /// </summary>
-public sealed record PendingLeaseRequest(Airline Airline, AircraftType Type, int Quantity, int RequestedQuarter);
+public sealed record PendingLeaseRequest(Airline Airline, AircraftType Type, int Quantity, int RequestedQuarter, AircraftPurpose? Purpose = null);

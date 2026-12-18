@@ -661,6 +661,12 @@ public class AiToolkitTests
         Assert.Equal(1, AiToolkit.SwapTargetCount(context with { LastQuarterSeatsCarriedByRoute = real }, load, SwapTarget, StopList.Empty));
     }
 
+    private static AircraftPurpose SwapPurpose(RouteLoad load) => new(AircraftPurposeKind.TypeSwap, load.Route.Origin, load.Route.Destination);
+
+    /// <summary>One purchase of this airline's own not yet delivered, placed for <paramref name="purpose"/>.</summary>
+    private static IReadOnlyList<PendingAircraftOrder> OnOrder(AircraftType type, int quantity, AircraftPurpose? purpose) =>
+        new[] { new PendingAircraftOrder(new Airline("self", Array.Empty<Route>()), type, quantity, OrderedQuarter: 1, purpose) };
+
     private static (System.Collections.Generic.List<QuarterOrder> Orders, System.Collections.Generic.HashSet<int> Reserved, int Spent) ProposeSwap(
         StrategyContext context, RouteLoad load, bool canBuyOutright = false, bool allowLeaseOrBuy = true)
     {
@@ -745,24 +751,68 @@ public class AiToolkitTests
     }
 
     [Fact]
-    public void TryProposeTypeSwap_AircraftOnOrder_ComeOffTheShortfall()
+    public void TryProposeTypeSwap_SwapUnderWay_OrdersNothingMore()
     {
-        // Target 3, 1 idle, 1 already on order: only 1 more is ordered.
+        // Target 3 with 1 spare idle: 1 aircraft for this swap still on
+        // order, or 1 that arrived for it and is being held - either way
+        // the swap is under way, and nothing more is ordered for it.
         var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
-        var onOrder = context with { AircraftOnOrderByTypeId = new System.Collections.Generic.Dictionary<string, int> { [SwapTarget.Id] = 1 } };
+        var onOrder = context with { AircraftOnOrder = OnOrder(SwapTarget, 1, SwapPurpose(load)) };
+        var arrived = context with { OwnFleet = FleetLedger.ApplyDelivery(context.OwnFleet, SwapTarget, 1, FleetOwnershipMode.Owned, SwapPurpose(load)) };
 
-        var (orders, reserved, spent) = ProposeSwap(onOrder, load);
+        foreach (var underWay in new[] { onOrder, arrived })
+        {
+            var (orders, reserved, spent) = ProposeSwap(underWay, load);
+            Assert.Empty(orders);
+            Assert.Empty(reserved);
+            Assert.Equal(0, spent);
+        }
+    }
 
-        Assert.Equal(1, Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders)).Quantity);
-        Assert.Empty(reserved);
-        Assert.Equal(1, spent);
+    [Fact]
+    public void TryProposeTypeSwap_ShortOfIdleUnits_OrdersTheShortfallWithTheSwapAsItsReason()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
+
+        var (orders, _, _) = ProposeSwap(context, load);
+
+        var lease = Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders));
+        Assert.Equal(2, lease.Quantity);
+        Assert.True(lease.Purpose!.IsSameAs(SwapPurpose(load)));
+    }
+
+    [Fact]
+    public void InHandOrOnOrderFor_CountsArrivedAircraftStillCarryingTheReason_PlusOrders()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 1, idleNew: 2, carriedInNewAircraft: 1);
+        var withReasons = context with
+        {
+            OwnFleet = FleetLedger.ApplyDelivery(context.OwnFleet, SwapTarget, 3, FleetOwnershipMode.Owned, SwapPurpose(load)),
+            AircraftOnOrder = OnOrder(SwapTarget, 4, SwapPurpose(load)),
+        };
+
+        Assert.Equal(0, context.InHandOrOnOrderFor(SwapPurpose(load)));
+        Assert.Equal(7, withReasons.InHandOrOnOrderFor(SwapPurpose(load)));
+    }
+
+    [Fact]
+    public void TryProposeTypeSwap_SameTypeOnOrderForAnotherRoute_DoesNotCount()
+    {
+        var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
+        var elsewhere = new AircraftPurpose(AircraftPurposeKind.TypeSwap, load.Route.Origin, MakeCity("z", Region.NorthAmerica, 5, 5, 50));
+        var growingThisRoute = new AircraftPurpose(AircraftPurposeKind.GrowRoute, load.Route.Origin, load.Route.Destination);
+        var onOrder = context with { AircraftOnOrder = OnOrder(SwapTarget, 2, elsewhere).Concat(OnOrder(SwapTarget, 2, growingThisRoute)).Concat(OnOrder(SwapTarget, 2, null)).ToList() };
+
+        var (orders, _, _) = ProposeSwap(onOrder, load);
+
+        Assert.Equal(2, Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders)).Quantity);
     }
 
     [Fact]
     public void TryProposeTypeSwap_AircraftOnOrderCoverTheShortfall_WaitsWithoutSpendingAnAction()
     {
         var (context, load, _) = SwapSetup(routeCount: 4, idleNew: 1, carriedInNewAircraft: 2.5);
-        var onOrder = context with { AircraftOnOrderByTypeId = new System.Collections.Generic.Dictionary<string, int> { [SwapTarget.Id] = 2, ["other"] = 9 } };
+        var onOrder = context with { AircraftOnOrder = OnOrder(SwapTarget, 2, SwapPurpose(load)).Concat(OnOrder(Aircraft, 9, SwapPurpose(load))).ToList() };
 
         var (orders, reserved, spent) = ProposeSwap(onOrder, load, canBuyOutright: true);
 
@@ -810,14 +860,19 @@ public class AiToolkitTests
     }
 
     [Fact]
-    public void OnOrder_CountsOnlyTheAskedType_ZeroWithoutTheRecord()
+    public void OnOrderFor_CountsTheSameReasonForTheSameRoute_EitherWayRound()
     {
-        var (context, _, _) = SwapSetup(routeCount: 1, idleNew: 0, carriedInNewAircraft: 1);
-        var onOrder = context with { AircraftOnOrderByTypeId = new System.Collections.Generic.Dictionary<string, int> { [SwapTarget.Id] = 2 } };
+        var (context, load, _) = SwapSetup(routeCount: 1, idleNew: 0, carriedInNewAircraft: 1);
+        var swap = SwapPurpose(load);
+        var reversed = new AircraftPurpose(AircraftPurposeKind.TypeSwap, load.Route.Destination, load.Route.Origin);
+        var grow = new AircraftPurpose(AircraftPurposeKind.GrowRoute, load.Route.Origin, load.Route.Destination);
+        var onOrder = context with { AircraftOnOrder = OnOrder(SwapTarget, 2, swap).Concat(OnOrder(Aircraft, 1, reversed)).Concat(OnOrder(SwapTarget, 4, null)).ToList() };
 
-        Assert.Equal(0, context.OnOrder(SwapTarget));
-        Assert.Equal(2, onOrder.OnOrder(SwapTarget));
-        Assert.Equal(0, onOrder.OnOrder(Aircraft));
+        Assert.Equal(0, context.OnOrderFor(swap));
+        Assert.Equal(3, onOrder.OnOrderFor(swap));
+        Assert.Equal(3, onOrder.OnOrderFor(reversed));
+        Assert.Equal(2, onOrder.OnOrderFor(swap, SwapTarget));
+        Assert.Equal(0, onOrder.OnOrderFor(grow));
     }
 
     [Fact]
@@ -2250,12 +2305,13 @@ public class AiToolkitTests
     }
 
     [Fact]
-    public void TryProposeCandidate_TypeAlreadyOnOrder_LeasesNothing()
+    public void TryProposeCandidate_RouteAlreadyOnOrder_LeasesNothing()
     {
-        // The aircraft on order arrives idle and opens the pair then.
+        // The aircraft on order for this pair arrives idle and opens it then.
         var home = MakeCity("h", Region.NorthAmerica, 0, 0, 100);
         var other = MakeCity("o", Region.NorthAmerica, 1, 1, 100);
-        var context = MakeContext(new[] { home, other }, home, actionCap: 3) with { AircraftOnOrderByTypeId = new Dictionary<string, int> { [Aircraft.Id] = 1 } };
+        var forThisPair = new AircraftPurpose(AircraftPurposeKind.NewRoute, other, home);
+        var context = MakeContext(new[] { home, other }, home, actionCap: 3) with { AircraftOnOrder = OnOrder(BigAircraft, 1, forThisPair) };
         (PairDemand, AircraftType, Money, bool)? best = (new PairDemand(home, other, 150, 1_000), Aircraft, Money.FromDollars(1), false);
         var orders = new List<QuarterOrder>();
         var spent = 0;
@@ -2264,6 +2320,23 @@ public class AiToolkitTests
 
         Assert.Empty(orders);
         Assert.Equal(0, spent);
+    }
+
+    [Fact]
+    public void TryProposeCandidate_TypeOnOrderForAnotherRoute_LeasesForThisOne()
+    {
+        var home = MakeCity("h", Region.NorthAmerica, 0, 0, 100);
+        var other = MakeCity("o", Region.NorthAmerica, 1, 1, 100);
+        var elsewhere = new AircraftPurpose(AircraftPurposeKind.NewRoute, home, MakeCity("z", Region.NorthAmerica, 5, 5, 100));
+        var context = MakeContext(new[] { home, other }, home, actionCap: 3) with { AircraftOnOrder = OnOrder(Aircraft, 1, elsewhere) };
+        (PairDemand, AircraftType, Money, bool)? best = (new PairDemand(home, other, 150, 1_000), Aircraft, Money.FromDollars(1), false);
+        var orders = new List<QuarterOrder>();
+        var spent = 0;
+
+        AiToolkit.TryProposeCandidate(context, best, new HashSet<string> { home.Id }, orders, new HashSet<int>(), new Dictionary<string, int>(), new Dictionary<string, int>(), ref spent);
+
+        var lease = Assert.IsType<LeaseAircraftOrder>(Assert.Single(orders));
+        Assert.Equal(new AircraftPurpose(AircraftPurposeKind.NewRoute, home, other), lease.Purpose);
     }
 
     [Fact]
@@ -2373,5 +2446,263 @@ public class AiToolkitTests
         Assert.NotNull(control);
         Assert.Contains("plain", new[] { blocked.Value.Pair.Origin.Id, blocked.Value.Pair.Destination.Id });
         Assert.Contains("gw", new[] { control.Value.Pair.Origin.Id, control.Value.Pair.Destination.Id });
+    }
+
+    // --- ActOnOrderReasons: aircraft that arrived for a reason go to it first ---
+
+    // A busy pair (ra-rb, flown by 2 of Aircraft), an open one (ra-rc) and
+    // a thin, losing one (ra-rd). On ra-rb a 200-seat swap earns more than
+    // the 100 seats flying it; a 50-seat one earns less.
+    private static readonly City RA = MakeCity("ra", Region.NorthAmerica, 0, 0, 100);
+    private static readonly City RB = MakeCity("rb", Region.NorthAmerica, 3, 3, 100);
+    private static readonly City RC = MakeCity("rc", Region.NorthAmerica, 3, -3, 100);
+    private static readonly City RD = MakeCity("rd", Region.NorthAmerica, 0, 10, 1);
+    private static readonly City Abroad = MakeCity("ab", Region.Europe, 5, 5, 100);
+    private static readonly AircraftType Bigger = Aircraft with { Id = "bigger", Seats = 200 };
+    private static readonly AircraftType Smaller = Aircraft with { Id = "smaller", Seats = 50 };
+
+    private static StrategyContext ReasonContext(AirlineFleet fleet, int actionCap = 3, IReadOnlyList<Route>? routes = null, int quarterNumber = 1,
+        System.Collections.Generic.IReadOnlyDictionary<(string OriginId, string DestinationId), AiRouteHistory>? history = null) =>
+        MakeContext(new[] { RA, RB, RC, RD, Abroad }, RA, actionCap: actionCap, routes: routes ?? new[] { new Route(RA, RB, Aircraft, AircraftCount: 2) },
+            fleet: fleet, eraTypes: new[] { Aircraft, Bigger, Smaller }, quarterNumber: quarterNumber, routeHistoryByPair: history);
+
+    private static AirlineFleet Arrived(AircraftType type, int quantity, AircraftPurposeKind kind, City origin, City destination, AirlineFleet? fleet = null) =>
+        FleetLedger.ApplyDelivery(fleet ?? AirlineFleet.Empty, type, quantity, FleetOwnershipMode.Owned, new AircraftPurpose(kind, origin, destination));
+
+    private static (System.Collections.Generic.List<QuarterOrder> Orders, System.Collections.Generic.HashSet<int> Reserved, int Spent) ActOnReasons(
+        StrategyContext context, int spent = 0, Func<AircraftPurpose, bool>? accepts = null, System.Collections.Generic.IEnumerable<int>? alreadyReserved = null)
+    {
+        var orders = new System.Collections.Generic.List<QuarterOrder>();
+        var reserved = new System.Collections.Generic.HashSet<int>(alreadyReserved ?? Array.Empty<int>());
+        AiToolkit.ActOnOrderReasons(context, orders, reserved, new System.Collections.Generic.Dictionary<string, int>(), new System.Collections.Generic.Dictionary<string, int>(), ref spent, accepts);
+        return (orders, reserved, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_NoReasonedAircraft_DoesNothing()
+    {
+        var (orders, reserved, spent) = ActOnReasons(ReasonContext(FleetLedger.ApplyDelivery(AirlineFleet.Empty, Bigger, 2, FleetOwnershipMode.Owned)));
+
+        Assert.Empty(orders);
+        Assert.Empty(reserved);
+        Assert.Equal(0, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_SwapArrived_SwapsAtTheSizedCount()
+    {
+        // The route was given the other way round: still the same route.
+        var (orders, reserved, spent) = ActOnReasons(ReasonContext(Arrived(Bigger, 2, AircraftPurposeKind.TypeSwap, RB, RA)));
+
+        var swap = Assert.IsType<AdjustRouteOrder>(Assert.Single(orders));
+        Assert.Equal((RA, RB, Bigger.Id, 2), (swap.Origin, swap.Destination, swap.AircraftType.Id, swap.AircraftCount));
+        Assert.Equal(new[] { 1, 2 }, reserved.OrderBy(id => id));
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_SwapPartlyArrived_RestOnOrder_HoldsWithoutAnAction()
+    {
+        var context = ReasonContext(Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RB))
+            with { AircraftOnOrder = OnOrder(Bigger, 1, new AircraftPurpose(AircraftPurposeKind.TypeSwap, RA, RB)) };
+
+        var (orders, reserved, spent) = ActOnReasons(context);
+
+        Assert.Empty(orders);
+        Assert.Equal(new[] { 1 }, reserved);
+        Assert.Equal(0, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_SwapPartlyArrived_NothingMoreComing_SwapsWithWhatArrived()
+    {
+        var (orders, _, _) = ActOnReasons(ReasonContext(Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RB)));
+
+        Assert.Equal(1, Assert.IsType<AdjustRouteOrder>(Assert.Single(orders)).AircraftCount);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_SwapTopsUpWithASpareAircraft_NeverOneHeldForAnotherRoute()
+    {
+        // The swap wants 3: 1 spare (unit 1), 1 arrived for it (unit 2), and
+        // 1 arrived for a new route elsewhere (unit 3) - that one isn't taken.
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Bigger, 1, FleetOwnershipMode.Owned);
+        fleet = Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RB, fleet);
+        fleet = Arrived(Bigger, 1, AircraftPurposeKind.NewRoute, RA, RC, fleet);
+
+        var (orders, reserved, _) = ActOnReasons(ReasonContext(fleet, routes: new[] { new Route(RA, RB, Aircraft, AircraftCount: 3) }), spent: 2);
+
+        Assert.Equal(2, Assert.IsType<AdjustRouteOrder>(Assert.Single(orders)).AircraftCount);
+        Assert.Equal(new[] { 1, 2, 3 }, reserved.OrderBy(id => id)); // 3 held for its own route, no action left for it
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_SwapNeverTopsUpWithAnAircraftAlreadyReserved()
+    {
+        // Unit 1 is a spare the caller already reserved; the swap goes ahead
+        // with the one that arrived for it.
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Bigger, 1, FleetOwnershipMode.Owned);
+        fleet = Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RB, fleet);
+
+        var (orders, reserved, _) = ActOnReasons(ReasonContext(fleet), alreadyReserved: new[] { 1 });
+
+        Assert.Equal(1, Assert.IsType<AdjustRouteOrder>(Assert.Single(orders)).AircraftCount);
+        Assert.Equal(new[] { 1, 2 }, reserved.OrderBy(id => id));
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_ValidReason_NoActionLeft_HeldForLater()
+    {
+        var (orders, reserved, spent) = ActOnReasons(ReasonContext(Arrived(Bigger, 2, AircraftPurposeKind.TypeSwap, RA, RB)), spent: 3);
+
+        Assert.Empty(orders);
+        Assert.Equal(new[] { 1, 2 }, reserved.OrderBy(id => id));
+        Assert.Equal(3, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_SwapNoLongerValid_Released()
+    {
+        var pairKey = QuarterEngine.NormalizedPairKey(RA, RB);
+        var justSwapped = new System.Collections.Generic.Dictionary<(string, string), AiRouteHistory> { [pairKey] = new(null, null, 0, LastTypeSwapQuarter: 9) };
+        var cases = new[]
+        {
+            ReasonContext(Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RC)), // the route is gone
+            ReasonContext(Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RB), routes: new[] { new Route(RA, RB, Bigger, 2) }), // already flies it
+            ReasonContext(Arrived(Bigger, 1, AircraftPurposeKind.TypeSwap, RA, RB), quarterNumber: 10, history: justSwapped), // just re-fleeted another way
+            ReasonContext(Arrived(Smaller, 1, AircraftPurposeKind.TypeSwap, RA, RB)), // no longer an improvement
+            ReasonContext(Arrived(Bigger with { Id = "short", RangeKm = 10 }, 1, AircraftPurposeKind.TypeSwap, RA, RB)), // can't fly it
+        };
+
+        foreach (var context in cases)
+        {
+            var (orders, reserved, spent) = ActOnReasons(context);
+            Assert.Empty(orders);
+            Assert.Empty(reserved);
+            Assert.Equal(0, spent);
+        }
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_GrowArrived_PlacesOneAQuarter_HoldsTheRest()
+    {
+        var (orders, reserved, spent) = ActOnReasons(ReasonContext(Arrived(Aircraft, 2, AircraftPurposeKind.GrowRoute, RB, RA)));
+
+        var grow = Assert.IsType<RouteOrder>(Assert.Single(orders));
+        Assert.Equal((RA, RB, Aircraft.Id), (grow.Origin, grow.Destination, grow.Aircraft.Id));
+        Assert.Equal(new[] { 1, 2 }, reserved.OrderBy(id => id));
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_GrowNoActionLeft_Held()
+    {
+        var (orders, reserved, _) = ActOnReasons(ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, RB)), spent: 3);
+
+        Assert.Empty(orders);
+        Assert.Equal(new[] { 1 }, reserved);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_GrowNoLongerValid_Released()
+    {
+        var pairKey = QuarterEngine.NormalizedPairKey(RA, RB);
+        var emptySeats = new System.Collections.Generic.Dictionary<(string, string), long> { [pairKey] = 10 };
+        var justShrunk = new System.Collections.Generic.Dictionary<(string, string), AiRouteHistory> { [pairKey] = new(LastShrunkQuarter: 9, null, 0) };
+        var gateway = RB with { IsGateway = true, GateCapacity = 3 };
+        var cases = new[]
+        {
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, RC)), // the route is gone
+            ReasonContext(Arrived(Bigger, 1, AircraftPurposeKind.GrowRoute, RA, RB)), // the route flies another type now
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, RB), quarterNumber: 10, history: justShrunk), // just shrunk
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, RB)) with { LastQuarterSeatsCarriedByRoute = emptySeats }, // empty seats
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, gateway), routes: new[] { new Route(RA, gateway, Aircraft, 2) })
+                with { AvailableSlotsByCity = new System.Collections.Generic.Dictionary<string, int> { [gateway.Id] = 0 } }, // no slot
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, RB with { AutoCapacity = 4 }), routes: new[] { new Route(RA, RB with { AutoCapacity = 4 }, Aircraft, 2) })
+                with { CityWideSlotsRemaining = new System.Collections.Generic.Dictionary<string, int> { [RB.Id] = 0 } }, // no room at the city
+        };
+
+        foreach (var (context, i) in cases.Select((c, i) => (c, i)))
+        {
+            var (orders, reserved, _) = ActOnReasons(context);
+            Assert.True(orders.Count == 0 && reserved.Count == 0, $"case {i}");
+        }
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_NewRouteArrived_OpensItFromTheNetwork()
+    {
+        // Given from the far end; opened from home, where the airline can originate.
+        var (orders, reserved, spent) = ActOnReasons(ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RC, RA)));
+
+        var open = Assert.IsType<RouteOrder>(Assert.Single(orders));
+        Assert.Equal((RA, RC), (open.Origin, open.Destination));
+        Assert.Equal(new[] { 1 }, reserved);
+        Assert.Equal(1, spent);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_NewRouteNoActionLeft_Held()
+    {
+        var (orders, reserved, _) = ActOnReasons(ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RC)), spent: 3);
+
+        Assert.Empty(orders);
+        Assert.Equal(new[] { 1 }, reserved);
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_NewRouteNoLongerValid_Released()
+    {
+        var justClosed = new System.Collections.Generic.Dictionary<(string, string), AiRouteHistory> { [QuarterEngine.NormalizedPairKey(RA, RC)] = new(null, LastClosedQuarter: 9, 0) };
+        var cases = new[]
+        {
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RB)), // already served
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RC), quarterNumber: 10, history: justClosed), // just closed
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RC, RD)), // neither end in the network
+            ReasonContext(Arrived(Aircraft with { Id = "short", RangeKm = 10 }, 1, AircraftPurposeKind.NewRoute, RA, RC)), // out of range
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RC with { AutoCapacity = 4 }))
+                with { CityWideSlotsRemaining = new System.Collections.Generic.Dictionary<string, int> { [RC.Id] = 0 } }, // no room to open it
+            ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RD)), // no longer profitable
+        };
+
+        foreach (var (context, i) in cases.Select((c, i) => (c, i)))
+        {
+            var (orders, reserved, _) = ActOnReasons(context);
+            Assert.True(orders.Count == 0 && reserved.Count == 0, $"case {i}");
+        }
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_OldestAircraftFirst_WhenActionsRunOut()
+    {
+        // One action left: the growth aircraft (unit 1) arrived first.
+        var fleet = Arrived(Aircraft, 1, AircraftPurposeKind.GrowRoute, RA, RB);
+        fleet = Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RC, fleet);
+
+        var (orders, reserved, _) = ActOnReasons(ReasonContext(fleet), spent: 2);
+
+        Assert.Equal(RB, Assert.IsType<RouteOrder>(Assert.Single(orders)).Destination);
+        Assert.Equal(new[] { 1, 2 }, reserved.OrderBy(id => id));
+    }
+
+    [Fact]
+    public void ActOnOrderReasons_ReasonTheStrategyDoesNotTake_Released()
+    {
+        var (orders, reserved, _) = ActOnReasons(ReasonContext(Arrived(Aircraft, 1, AircraftPurposeKind.NewRoute, RA, RC)), accepts: _ => false);
+
+        Assert.Empty(orders);
+        Assert.Empty(reserved);
+    }
+
+    [Fact]
+    public void HomeRegionOnly_TakesSwapsAndGrowthAnywhere_NewRoutesOnlyAtHome()
+    {
+        var accepts = AiToolkit.HomeRegionOnly(ReasonContext(AirlineFleet.Empty));
+
+        Assert.True(accepts(new AircraftPurpose(AircraftPurposeKind.NewRoute, RA, RC)));
+        Assert.False(accepts(new AircraftPurpose(AircraftPurposeKind.NewRoute, RA, Abroad)));
+        Assert.False(accepts(new AircraftPurpose(AircraftPurposeKind.NewRoute, Abroad, RA)));
+        Assert.True(accepts(new AircraftPurpose(AircraftPurposeKind.GrowRoute, RA, Abroad)));
+        Assert.True(accepts(new AircraftPurpose(AircraftPurposeKind.TypeSwap, RA, Abroad)));
     }
 }

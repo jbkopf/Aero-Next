@@ -183,6 +183,10 @@ public sealed class BalancedGrowthStrategy : IAiStrategy
         var touchedRegions = AiToolkit.TouchedRegions(context);
         var targetRegionCount = context.TargetRegionCountOverride ?? DefaultTargetRegionCount;
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent);
+
         // Reinforce what's already there first - the same "proven demand
         // beats an open bet" priority NetworkOptimizerStrategy's own step
         // 2 uses: idle aircraft onto the existing route they'd earn most

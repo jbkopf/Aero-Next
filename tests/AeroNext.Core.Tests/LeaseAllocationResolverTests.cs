@@ -61,19 +61,50 @@ public class LeaseAllocationResolverTests
     // --- Submit / ResolveQuarter ---
 
     [Fact]
-    public void Submit_TwoRequestsFromTheSameAirlineForTheSameType_CombineIntoOneRequest()
+    public void Submit_TwoRequestsFromTheSameAirlineForTheSameType_CompeteAsOne_DeliverWithTheirOwnReasons()
     {
         var type = new AircraftType("t", "Test", Seats: 100, AvailableFromYear: 1970);
         var a = MakeAirline("A");
-        var board = LeaseAllocationResolver.Submit(LeaseRequestBoard.Empty, a, new LeaseAircraftOrder(type, Quantity: 1), currentQuarter: 1);
-        board = LeaseAllocationResolver.Submit(board, a, new LeaseAircraftOrder(type, Quantity: 2), currentQuarter: 1);
+        var (grow, swap) = TwoReasons();
+        var board = LeaseAllocationResolver.Submit(LeaseRequestBoard.Empty, a, new LeaseAircraftOrder(type, Quantity: 1, grow), currentQuarter: 1);
+        board = LeaseAllocationResolver.Submit(board, a, new LeaseAircraftOrder(type, Quantity: 2, swap), currentQuarter: 1);
         var year = 1970 + Timeline.LeaseEligibilityDelayYears + 100; // cap = 20, well above the combined 3 requested
 
         var (resolvedBoard, deliveries) = LeaseAllocationResolver.ResolveQuarter(board, currentQuarter: 2, year, new SimRng(1));
 
-        var delivery = Assert.Single(deliveries);
-        Assert.Equal(3, delivery.Quantity); // 1 + 2 combined, not two independent competitors
+        Assert.Equal(new[] { (1, grow), (2, swap) }, deliveries.Select(d => (d.Quantity, d.Purpose!)));
+        Assert.Equal(LeaseAllocationResolver.ResolveQuarter(Combined(type, a, 3), 2, year, new SimRng(1)).Deliveries.Single().UpfrontCost,
+            deliveries[0].UpfrontCost + deliveries[1].UpfrontCost);
         Assert.Empty(resolvedBoard.Queue);
+    }
+
+    [Fact]
+    public void ResolveQuarter_SameAirlinesRequestsPartlyFilled_FillInTheOrderSubmitted()
+    {
+        // At the type's first lease-eligible year the cap is 2: the airline's
+        // combined ask of 3 gets 2, filling its first request, then 1 of
+        // its second - exactly what a single request for 3 would get.
+        var type = new AircraftType("t", "Test", Seats: 100, AvailableFromYear: 1970);
+        var a = MakeAirline("A");
+        var (grow, swap) = TwoReasons();
+        var board = LeaseAllocationResolver.Submit(LeaseRequestBoard.Empty, a, new LeaseAircraftOrder(type, Quantity: 1, grow), currentQuarter: 1);
+        board = LeaseAllocationResolver.Submit(board, a, new LeaseAircraftOrder(type, Quantity: 2, swap), currentQuarter: 1);
+        var year = 1970 + Timeline.LeaseEligibilityDelayYears;
+
+        var (_, deliveries) = LeaseAllocationResolver.ResolveQuarter(board, currentQuarter: 2, year, new SimRng(1));
+
+        Assert.Equal(new[] { (1, grow), (1, swap) }, deliveries.Select(d => (d.Quantity, d.Purpose!)));
+        Assert.Equal(2, LeaseAllocationResolver.ResolveQuarter(Combined(type, a, 3), 2, year, new SimRng(1)).Deliveries.Single().Quantity);
+    }
+
+    private static LeaseRequestBoard Combined(AircraftType type, Airline airline, int quantity) =>
+        LeaseAllocationResolver.Submit(LeaseRequestBoard.Empty, airline, new LeaseAircraftOrder(type, quantity), currentQuarter: 1);
+
+    private static (AircraftPurpose Grow, AircraftPurpose Swap) TwoReasons()
+    {
+        var x = new City("x", "X", Region.NorthAmerica, 0, 0, 50, false, null, null);
+        var y = new City("y", "Y", Region.NorthAmerica, 1, 1, 50, false, null, null);
+        return (new AircraftPurpose(AircraftPurposeKind.GrowRoute, x, y), new AircraftPurpose(AircraftPurposeKind.TypeSwap, x, y));
     }
 
     [Fact]

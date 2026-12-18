@@ -1,6 +1,7 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
+using AeroNext.Core.World;
 using Xunit;
 
 namespace AeroNext.Core.Tests;
@@ -34,25 +35,29 @@ public class AircraftOrderResolverTests
     }
 
     [Fact]
-    public void OnOrderByTypeId_SumsOneAirlinesUndeliveredOrdersPerType()
+    public void OrdersOf_OneAirlinesUndeliveredOrders_KeepTheirReasonThroughAPartialShipment()
     {
         var a = MakeAirline("A");
         var b = MakeAirline("B");
         var other = Type with { Id = "727" };
+        var x = new City("x", "X", Region.NorthAmerica, 0, 0, 50, false, null, null);
+        var y = new City("y", "Y", Region.NorthAmerica, 1, 1, 50, false, null, null);
+        var swap = new AircraftPurpose(AircraftPurposeKind.TypeSwap, x, y);
         var board = AircraftOrderBoard.Empty;
-        board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(Type, Quantity: 2), currentQuarter: 1);
-        board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(Type, Quantity: 3), currentQuarter: 2);
+        board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(Type, Quantity: 2, swap), currentQuarter: 1);
         board = AircraftOrderResolver.Submit(board, a, new AircraftOrder(other, Quantity: 1), currentQuarter: 2);
         board = AircraftOrderResolver.Submit(board, b, new AircraftOrder(Type, Quantity: 7), currentQuarter: 1);
 
-        // Quarter 2 ships 1 of A's first 707 order (rate 1), leaving 1 + 3.
-        (board, _) = AircraftOrderResolver.ResolveQuarter(board, currentQuarter: 2);
+        // Quarter 2 ships 1 of A's 707 order (rate 1), leaving 1 still on order.
+        IReadOnlyList<AircraftDelivery> deliveries;
+        (board, deliveries) = AircraftOrderResolver.ResolveQuarter(board, currentQuarter: 2);
 
-        var onOrder = board.OnOrderByTypeId("A");
-        Assert.Equal(2, onOrder.Count);
-        Assert.Equal(4, onOrder["707"]);
-        Assert.Equal(1, onOrder["727"]);
-        Assert.Empty(board.OnOrderByTypeId("C"));
+        Assert.Equal(swap, Assert.Single(deliveries).Purpose);
+        var orders = board.OrdersOf("A");
+        Assert.Equal(2, orders.Count);
+        Assert.Equal((1, swap), (orders.Single(o => o.Type.Id == "707").Quantity, orders.Single(o => o.Type.Id == "707").Purpose));
+        Assert.Null(orders.Single(o => o.Type.Id == "727").Purpose);
+        Assert.Empty(board.OrdersOf("C"));
     }
 
     [Fact]

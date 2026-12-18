@@ -177,14 +177,14 @@ namespace AeroNext.Core.Ai;
 /// AiToolkit.ApplyManagementToolkit never fires - the same permissive
 /// default every field here uses.
 ///
-/// Orders-on-hand follow-up (2026-11-25): AircraftOnOrderByTypeId - how
-/// many aircraft of each type this airline has bought but not yet had
-/// delivered (AircraftOrderBoard.OnOrderByTypeId), so a strategy can count
-/// them as on their way instead of ordering the same need again every
-/// quarter a production line keeps it waiting. Only purchases: a lease
-/// request always resolves at the start of the next quarter, before any
-/// strategy decides. Null means no visibility - nothing counted as on
-/// order, as before. Read through OnOrder.
+/// Orders-on-hand follow-up (2026-11-25): AircraftOnOrder - this
+/// airline's own purchases not yet delivered (AircraftOrderBoard.OrdersOf),
+/// each with the reason it was placed (AircraftPurpose), so a strategy
+/// counts aircraft already coming for a need instead of ordering for that
+/// need again every quarter a production line keeps it waiting. Only
+/// purchases: a lease request always resolves at the start of the next
+/// quarter, before any strategy decides. Null means no visibility -
+/// nothing counted as on order. Read through OnOrderFor.
 /// </summary>
 public sealed record StrategyContext(
     IReadOnlyList<Route> CurrentRoutes,
@@ -215,10 +215,27 @@ public sealed record StrategyContext(
     IReadOnlyDictionary<(string OriginId, string DestinationId), long>? LastQuarterTurnedAwayByRoute = null,
     IReadOnlyDictionary<(string OriginId, string DestinationId), IReadOnlyList<Competition.PairOffer>>? LastQuarterRivalOffersByPair = null,
     IReadOnlyDictionary<int, int>? IdleQuartersByUnitId = null,
-    IReadOnlyDictionary<string, int>? AircraftOnOrderByTypeId = null)
+    IReadOnlyList<PendingAircraftOrder>? AircraftOnOrder = null)
 {
-    /// <summary>How many aircraft of <paramref name="type"/> this airline has on order and not yet delivered (0 without AircraftOnOrderByTypeId).</summary>
-    public int OnOrder(AircraftType type) => AircraftOnOrderByTypeId?.GetValueOrDefault(type.Id) ?? 0;
+    /// <summary>
+    /// How many aircraft this airline has on order for <paramref name="purpose"/>
+    /// (the same reason for the same route, AircraftPurpose.IsSameAs) and not
+    /// yet delivered - only of <paramref name="type"/> when given. 0 without
+    /// AircraftOnOrder.
+    /// </summary>
+    public int OnOrderFor(AircraftPurpose purpose, AircraftType? type = null) =>
+        AircraftOnOrder?
+            .Where(o => o.Purpose is not null && o.Purpose.IsSameAs(purpose) && (type is null || o.Type.Id == type.Id))
+            .Sum(o => o.Quantity) ?? 0;
+
+    /// <summary>
+    /// How many aircraft this airline has for <paramref name="purpose"/>,
+    /// arrived (idle, still carrying that reason) or still on order
+    /// (OnOrderFor). Above 0 means that job is already under way: a strategy
+    /// waits for it rather than ordering for the same route again.
+    /// </summary>
+    public int InHandOrOnOrderFor(AircraftPurpose purpose) =>
+        OwnFleet.Idle.Count(u => u.Purpose is not null && u.Purpose.IsSameAs(purpose)) + OnOrderFor(purpose);
 
     /// <summary>Aircraft types this airline could newly purchase right now - PurchasableTypes when a real restricted list was computed, EraAvailableTypes otherwise.</summary>
     public IReadOnlyList<AircraftType> PurchasableOrEraTypes => PurchasableTypes ?? EraAvailableTypes;

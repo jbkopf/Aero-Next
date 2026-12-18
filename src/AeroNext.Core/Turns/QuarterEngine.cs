@@ -585,9 +585,7 @@ public static class QuarterEngine
                     continue;
                 }
 
-                unitToAssign = workingFleet.Idle
-                    .Where(u => u.Type.Id == routeOrder.Aircraft.Id)
-                    .OrderBy(u => u.Id)
+                unitToAssign = IdleUnitsForRoute(workingFleet, routeOrder.Aircraft, routeOrder.Origin, routeOrder.Destination)
                     .FirstOrDefault();
 
                 if (unitToAssign is null)
@@ -605,9 +603,7 @@ public static class QuarterEngine
                 var swapRouteKey = RouteKeyString(swapOrder.Origin, swapOrder.Destination);
                 unitsToDetachForSwap = workingFleet.Units.Where(u => u.AssignedRouteKey == swapRouteKey).OrderBy(u => u.Id).ToList();
 
-                unitsToAssignForSwap = workingFleet.Idle
-                    .Where(u => u.Type.Id == swapOrder.AircraftType.Id)
-                    .OrderBy(u => u.Id)
+                unitsToAssignForSwap = IdleUnitsForRoute(workingFleet, swapOrder.AircraftType, swapOrder.Origin, swapOrder.Destination)
                     .Take(swapOrder.AircraftCount)
                     .ToList();
 
@@ -944,6 +940,26 @@ public static class QuarterEngine
     /// </summary>
     public static (string, string) NormalizedPairKey(City a, City b) =>
         string.CompareOrdinal(a.Id, b.Id) <= 0 ? (a.Id, b.Id) : (b.Id, a.Id);
+
+    /// <summary>
+    /// The idle units of <paramref name="type"/> in the order a RouteOrder
+    /// or AdjustRouteOrder on this route takes them: units acquired for
+    /// this route first (FleetUnit.Purpose), then units acquired for no
+    /// reason in particular, then units acquired for another route - each
+    /// group oldest unit first. So an aircraft bought for one route isn't
+    /// handed to another while a spare one would do, yet a reason never
+    /// stops an aircraft from being used. Public so a strategy can reserve
+    /// exactly the units the engine will assign.
+    /// </summary>
+    public static IEnumerable<FleetUnit> IdleUnitsForRoute(AirlineFleet fleet, AircraftType type, City origin, City destination)
+    {
+        var pairKey = NormalizedPairKey(origin, destination);
+
+        return fleet.Idle
+            .Where(u => u.Type.Id == type.Id)
+            .OrderBy(u => u.Purpose is null ? 1 : u.Purpose.PairKey == pairKey ? 0 : 2)
+            .ThenBy(u => u.Id);
+    }
 
     /// <summary>
     /// Aircraft-acquisition-limits follow-up (docs/AIRCRAFT_ACQUISITION_ROADMAP.md):

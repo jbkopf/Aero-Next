@@ -134,20 +134,52 @@ public class GrowExistingRouteTests
     }
 
     [Fact]
-    public void TypeAlreadyOnOrder_IsNotOrderedAgain()
+    public void RouteAlreadyOnOrder_IsNotOrderedAgain()
     {
         // Same setup as BuysOnlyWhenNoIdleAircraftHasAProfitableRoute, but a
-        // Y is already on order: it arrives idle and grows home-far then, so
-        // nothing more is bought for it - and with no other full route,
-        // nothing at all.
+        // Y is already on order to grow home-far: it arrives idle and grows
+        // the route then, so nothing more is bought for it - and with no
+        // other full route, nothing at all.
         var routes = new[] { new Route(Home, Thin, X, 1), new Route(Home, Far, Y, 1) };
-        var context = Context(routes, Fleet(routes, X)) with { AircraftOnOrderByTypeId = new Dictionary<string, int> { ["y"] = 1 } };
+        var context = Context(routes, Fleet(routes, X)) with { AircraftOnOrder = OnOrder(Y, new AircraftPurpose(AircraftPurposeKind.GrowRoute, Far, Home)) };
 
         var (orders, spent) = Grow(context);
 
         Assert.Empty(orders);
         Assert.Equal(0, spent);
     }
+
+    [Fact]
+    public void RouteAlreadyHasAnAircraftHeldForIt_IsNotOrderedAgain()
+    {
+        // A Y arrived to grow home-far and is being held (no action was
+        // left for it): it's placed next quarter, so nothing more is bought.
+        var routes = new[] { new Route(Home, Thin, X, 1), new Route(Home, Far, Y, 1) };
+        var fleet = FleetLedger.ApplyDelivery(Fleet(routes, X), Y, 1, FleetOwnershipMode.Owned, new AircraftPurpose(AircraftPurposeKind.GrowRoute, Home, Far));
+        var held = new HashSet<int> { fleet.Units.Max(u => u.Id) };
+        var orders = new List<QuarterOrder>();
+        var spent = 0;
+
+        AiToolkit.GrowExistingRoute(Context(routes, fleet), orders, ref spent, held, new Dictionary<string, int>(), new Dictionary<string, int>(), 3);
+
+        Assert.Empty(orders);
+    }
+
+    [Fact]
+    public void TypeOnOrderForAnotherRoute_StillOrdersForThisOne_WithItsReason()
+    {
+        var routes = new[] { new Route(Home, Thin, X, 1), new Route(Home, Far, Y, 1) };
+        var context = Context(routes, Fleet(routes, X)) with { AircraftOnOrder = OnOrder(Y, new AircraftPurpose(AircraftPurposeKind.GrowRoute, Home, Thin)) };
+
+        var (orders, _) = Grow(context);
+
+        var order = Assert.IsType<AircraftOrder>(Assert.Single(orders));
+        Assert.Equal("y", order.Type.Id);
+        Assert.Equal(new AircraftPurpose(AircraftPurposeKind.GrowRoute, Home, Far), order.Purpose);
+    }
+
+    private static IReadOnlyList<PendingAircraftOrder> OnOrder(AircraftType type, AircraftPurpose purpose) =>
+        new[] { new PendingAircraftOrder(new Airline("self", Array.Empty<Route>()), type, 1, OrderedQuarter: 1, purpose) };
 
     [Fact]
     public void LeasesWhenBuyingIsNotComfortablyAffordable()

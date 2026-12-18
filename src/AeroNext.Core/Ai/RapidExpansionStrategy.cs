@@ -1,5 +1,6 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Finance;
+using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
 using AeroNext.Core.World;
 
@@ -135,6 +136,10 @@ public sealed class RapidExpansionStrategy : IAiStrategy
         var validOriginCityIds = AiToolkit.ValidOriginCityIds(context);
         var stopPaths = new StopPathFinder(context.AllCities);
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent);
+
         // 1. New pair first, cross-region preferred - the inversion from
         // BaselineAi's own order. A gateway already won but not yet built
         // out takes priority over chasing a fresh one - see
@@ -170,7 +175,7 @@ public sealed class RapidExpansionStrategy : IAiStrategy
             {
                 var aircraft = idleBest.Value.Aircraft;
                 var stops = AiToolkit.OrientStops(idleBest.Value.Pair, origin, idleBest.Value.Stops);
-                var idleUnit = context.OwnFleet.Idle.Where(u => u.Type.Id == aircraft.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).First();
+                var idleUnit = QuarterEngine.IdleUnitsForRoute(context.OwnFleet, aircraft, origin, destination).First(u => !reservedUnitIds.Contains(u.Id));
                 orders.Add(new RouteOrder(origin, destination, aircraft, stops));
                 reservedUnitIds.Add(idleUnit.Id);
                 BaselineAi.ReserveSlots(origin, destination, slotsReservedByCity, stops);
@@ -201,10 +206,11 @@ public sealed class RapidExpansionStrategy : IAiStrategy
                 var oriented = bestUnserved is not null && AiToolkit.TryOrientFromValidOrigin(bestUnserved, validOriginCityIds, out var newOrigin, out var newDestination)
                     ? (Origin: newOrigin, Destination: newDestination)
                     : ((City Origin, City Destination)?)null;
+                var purpose = oriented is null ? null : new AircraftPurpose(AircraftPurposeKind.NewRoute, oriented.Value.Origin, oriented.Value.Destination);
 
-                // One already on order arrives idle and the idle-fleet path
-                // above opens a pair with it - don't order another.
-                if (bestAircraft is not null && context.OnOrder(bestAircraft) > 0)
+                // One already on order for this pair opens it when it
+                // arrives (AiToolkit.ActOnOrderReasons) - don't order another.
+                if (purpose is not null && context.InHandOrOnOrderFor(purpose) > 0)
                 {
                     oriented = null;
                 }
@@ -213,7 +219,7 @@ public sealed class RapidExpansionStrategy : IAiStrategy
                     && AiToolkit.CanPurchase(context, bestAircraft)
                     && context.AvailableCash is not null && FinancialState.CanAfford(context.AvailableCash.Value, ComfortableOrderCost(bestAircraft)))
                 {
-                    orders.Add(new AircraftOrder(bestAircraft, Quantity: 1));
+                    orders.Add(new AircraftOrder(bestAircraft, Quantity: 1, purpose));
                     spent += 1;
                 }
                 else if (bestAircraft is not null && oriented is not null && spent + 1 <= context.ActionCap
@@ -225,7 +231,7 @@ public sealed class RapidExpansionStrategy : IAiStrategy
                     // delivered it shows up idle and a later quarter's
                     // own re-evaluation opens the pair via this same
                     // step's idle-fleet path above.
-                    orders.Add(new LeaseAircraftOrder(bestAircraft, Quantity: 1));
+                    orders.Add(new LeaseAircraftOrder(bestAircraft, Quantity: 1, purpose));
                     spent += 1;
                 }
             }

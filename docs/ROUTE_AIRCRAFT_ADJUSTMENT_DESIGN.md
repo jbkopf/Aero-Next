@@ -75,6 +75,94 @@ notification, so they aren't surprised by it.
 > swaps on multi-aircraft routes keeping one aircraft: 62% of those had
 > only 0-1 idle units of the new type, because the AI acquired swap
 > aircraft one at a time.
+>
+> **AI knows its own orders (decided by the user):** the AI sees what it
+> already has on the production line (`StrategyContext.AircraftOnOrder`,
+> filled from `AircraftOrderBoard.OrdersOf`), the same order book a
+> player sees, and why it placed each order (see "Order reasons" below).
+> A swap's shortfall counts the aircraft already coming for that swap, so
+> it orders only the rest, and nothing if they cover it. Growing a route
+> or opening a new pair doesn't order again for a route that already has
+> an aircraft coming (`StrategyContext.OnOrderFor`); the same type ordered
+> for a different route doesn't count. Leases need no tracking: every
+> lease request resolves at the start of the next quarter, before the AI
+> decides anything, so none is ever pending.
+>
+> **Only acquire what can be acquired:** the AI buys a type only if it is
+> on sale this quarter (`AiToolkit.CanPurchase`) and leases only if it is
+> on the lease market (`AiToolkit.CanLease`). Why: out-of-production
+> types that could still be leased (the Comet, the Tu-104) were being
+> ordered outright every quarter. The engine rejected each order, so the
+> AI spent an action, received nothing, and ordered again next quarter.
+>
+> Measured together on the same 300-game Hard sweep, against demand
+> sizing alone:
+>
+> | | Demand sizing alone | + orders + purchasability |
+> |---|---|---|
+> | Swap orders | 67,327 | 48,403 |
+> | Same type re-ordered within 4 quarters | 57.7% | 35.6% |
+> | Multi-aircraft swaps keeping every aircraft | 78.9% | 80.0% |
+> | Aircraft left parked by swaps | 3,388 | 3,992 |
+>
+> A third of those swap orders (33.5%) came after the delivered aircraft
+> had been taken earlier in the same quarter by new-pair or growth steps,
+> so the swap ordered again. Order reasons, below, fix this.
+>
+> **Order reasons (2026-12-14, decided by the user):** every buy or lease
+> can carry the reason it was placed (`AircraftPurpose`): swap route X,
+> grow route X, or open route X, where X is the unordered city pair.
+> - *Carried, not remembered:* the reason travels on the order, through
+>   the production line (kept across partial shipments) or the lease
+>   pool, onto each delivered `FleetUnit`. One airline's lease requests
+>   for a type still compete for the pool as one bidder; its allocation
+>   fills them in the order submitted, one delivery per request, so each
+>   unit keeps its own reason. Putting a unit on any route clears it.
+> - *The engine respects it:* a `RouteOrder` or `AdjustRouteOrder` takes
+>   idle units ordered for that route first, then ones with no reason,
+>   and units ordered for another route only last
+>   (`QuarterEngine.IdleUnitsForRoute`). A reason never stops a unit
+>   being used.
+> - *Reasons come first:* every strategy's first step
+>   (`AiToolkit.ActOnOrderReasons`) re-checks the reasons on idle units,
+>   oldest unit first, before any route is opened, grown or re-fleeted.
+>   Still valid with an action to spare: acted on (1 action). Still valid
+>   but no action left, or a swap whose remaining aircraft are still on
+>   order: held, reserved from every other step. No longer valid (route
+>   gone or already changed, just swapped/shrunk/closed, no longer
+>   profitable or an improvement, out of reach, no slot): released, an
+>   ordinary idle unit that quarter. A growth reason places one aircraft
+>   a quarter. Home-region strategies only act on new routes at home; a
+>   distressed airline only on swaps.
+> - *Work under way isn't ordered twice:* while anything is on order or
+>   held for a route's swap, growth or opening
+>   (`StrategyContext.InHandOrOnOrderFor`), nothing more is ordered for
+>   it. The first version only counted aircraft still on order, so the
+>   swap check re-ordered for aircraft the reasons step was holding; the
+>   surplus arrived after the swap and sat idle (idle share 8.7%, swaps
+>   2.4x baseline).
+>
+> Measured on the same 300-game Hard sweep, against the state above:
+>
+> | | Before | Order reasons |
+> |---|---|---|
+> | Delivered aircraft in service the quarter they arrive | 79.5% | 91.6% |
+> | Mean wait from delivery to service | 0.69 q | 0.30 q |
+> | ...on the route they were ordered for | - | 90% |
+> | Delivered aircraft retired without ever flying | 3,184 | 1,478 |
+> | Idle share of the fleet | 5.4% | 6.5% |
+> | Type swaps per 100 airline-quarters | 29.0 | 59.8 |
+> | Swaps per swapped route | 1.82 | 2.26 |
+> | Swaps reversed within 8 quarters | 1.8% | 3.5% |
+> | Average winning quarter | 113.0 | 120.6 |
+> | Games with a winner / with a bankruptcy | 300 / 2 | 298 / 2 |
+>
+> Swap counts and reversals before were measured on 100 of the games.
+>
+> **Open:** swaps doubled. Swaps the AI used to lose, when another step
+> took the delivered aircraft, now finish, and an arrived swap only has
+> to beat the route's current type, not clear the bar it was ordered
+> under. Games also run about 8 quarters longer to a winner.
 
 Answered directly by the user (recorded here so the reasoning survives
 past this conversation):

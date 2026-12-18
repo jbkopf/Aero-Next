@@ -228,6 +228,10 @@ public sealed class NetworkOptimizerStrategy : IAiStrategy
         var spent = 0;
         var validOriginCityIds = AiToolkit.ValidOriginCityIds(context);
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent, AiToolkit.HomeRegionOnly(context));
+
         // 1. A marketing campaign, if one is estimated to pay for itself -
         // first claim on the budget, unlike the other strategies (which
         // run it after growth).

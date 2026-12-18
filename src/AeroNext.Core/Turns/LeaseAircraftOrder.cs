@@ -1,4 +1,5 @@
 using AeroNext.Core.Airlines;
+using AeroNext.Core.Fleet;
 
 namespace AeroNext.Core.Turns;
 
@@ -9,4 +10,5 @@ namespace AeroNext.Core.Turns;
 /// lease competes with yours), but it's still a real commitment of
 /// attention, not a free market posture.
 /// </summary>
-public sealed record LeaseAircraftOrder(AircraftType Type, int Quantity) : QuarterOrder;
+/// <param name="Purpose">Why the aircraft are being leased (optional) - carried onto each delivered unit, see AircraftPurpose.</param>
+public sealed record LeaseAircraftOrder(AircraftType Type, int Quantity, AircraftPurpose? Purpose = null) : QuarterOrder;

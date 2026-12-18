@@ -256,7 +256,7 @@ for (var q = 1; q <= campaignQuarters; q++)
     (campaignLeaseRequestBoard, campaignLeaseDeliveries) = LeaseAllocationResolver.ResolveQuarter(campaignLeaseRequestBoard, q, year, campaignLeaseAllocationRng);
     foreach (var leaseDelivery in campaignLeaseDeliveries)
     {
-        campaignFleets[leaseDelivery.Airline.Name] = FleetLedger.ApplyDelivery(campaignFleets[leaseDelivery.Airline.Name], leaseDelivery.Type, leaseDelivery.Quantity, FleetOwnershipMode.Leased);
+        campaignFleets[leaseDelivery.Airline.Name] = FleetLedger.ApplyDelivery(campaignFleets[leaseDelivery.Airline.Name], leaseDelivery.Type, leaseDelivery.Quantity, FleetOwnershipMode.Leased, leaseDelivery.Purpose);
         campaignFinances[leaseDelivery.Airline.Name] = campaignFinances[leaseDelivery.Airline.Name] with { CashBalance = campaignFinances[leaseDelivery.Airline.Name].CashBalance - leaseDelivery.UpfrontCost };
     }
 
@@ -298,7 +298,7 @@ for (var q = 1; q <= campaignQuarters; q++)
             TargetRegionCountOverride: campaignRegionCounts.TargetRegionCount,
             PurchasableTypes: campaignPurchasableTypes,
             LeasableTypes: campaignLeasableTypes,
-            AircraftOnOrderByTypeId: campaignAircraftOrderBoard.OnOrderByTypeId(name));
+            AircraftOnOrder: campaignAircraftOrderBoard.OrdersOf(name));
         var campaignStrategy = BaselineAi.SelectStrategy(campaignCurrentStrategyByName[name], q, campaignStrategyContext);
         campaignCurrentStrategyByName[name] = campaignStrategy;
         var orders = campaignStrategy.DecideOrders(campaignStrategyContext);
