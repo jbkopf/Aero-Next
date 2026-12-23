@@ -289,6 +289,18 @@ public static class QuarterEngine
                 continue;
             }
 
+            // One route per city pair (NormalizedPairKey): a RouteOrder
+            // flown the other way round from a route already served, or
+            // from one opened earlier this quarter, would otherwise become
+            // a second, separate route on the same pair - routes are keyed
+            // by direction. Growing a pair is ordered in the direction it
+            // already flies.
+            if (order is RouteOrder directionOrder && CommittedStops(directionOrder.Destination, directionOrder.Origin) is not null)
+            {
+                rejected.Add(order);
+                continue;
+            }
+
             if (order is AdjustRouteOrder swapStopsOrder && !RoutePath.AreValidStops(swapStopsOrder.Origin, swapStopsOrder.Stops, swapStopsOrder.Destination))
             {
                 rejected.Add(order);

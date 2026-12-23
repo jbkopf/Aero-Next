@@ -543,6 +543,50 @@ public class QuarterEngineTests
     }
 
     [Fact]
+    public void RunQuarter_RouteOrderTheOtherWayRound_FromAServedRoute_Rejected()
+    {
+        // Routes are keyed by direction: b->a beside a served a->b would
+        // be a second route on one pair. Growth is ordered a->b.
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var withUnits = FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, quantity: 2, FleetOwnershipMode.Owned);
+        var fleet = FleetLedger.Assign(withUnits, 1, "a-b");
+        var existing = new[] { new Route(a, b, Aircraft, AircraftCount: 1) };
+
+        var reversed = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { new RouteOrder(b, a, Aircraft) }, new[] { a, b }, demandModel, fleet);
+        var grown = QuarterEngine.RunQuarter(2, existing, QuarterEngine.BaseActionCap, new[] { new RouteOrder(a, b, Aircraft) }, new[] { a, b }, demandModel, fleet);
+
+        Assert.Single(reversed.RejectedOrders);
+        Assert.Equal(1, Assert.Single(reversed.Routes).AircraftCount);
+        Assert.Empty(grown.RejectedOrders);
+        Assert.Equal(2, Assert.Single(grown.Routes).AircraftCount);
+    }
+
+    [Fact]
+    public void RunQuarter_RouteOrderTheOtherWayRound_FromOneOpenedEarlierThisQuarter_Rejected()
+    {
+        // Two steps opening the same new pair in one quarter, each from its
+        // own end (fleet-aware and permissive alike).
+        var demandModel = new GravityDemandModel();
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var otherAircraft = new AircraftType("t2", "Test2", Seats: 100);
+        var orders = new QuarterOrder[] { new RouteOrder(a, b, Aircraft), new RouteOrder(b, a, otherAircraft) };
+        var fleet = FleetLedger.ApplyDelivery(FleetLedger.ApplyDelivery(AirlineFleet.Empty, Aircraft, 1, FleetOwnershipMode.Owned), otherAircraft, 1, FleetOwnershipMode.Owned);
+
+        foreach (var result in new[]
+        {
+            QuarterEngine.RunQuarter(1, Array.Empty<Route>(), QuarterEngine.BaseActionCap, orders, new[] { a, b }, demandModel, fleet),
+            QuarterEngine.RunQuarter(1, Array.Empty<Route>(), QuarterEngine.BaseActionCap, orders, new[] { a, b }, demandModel),
+        })
+        {
+            Assert.Equal(orders[1], Assert.Single(result.RejectedOrders));
+            Assert.Equal(("a", "b"), (Assert.Single(result.Routes).Origin.Id, result.Routes[0].Destination.Id));
+        }
+    }
+
+    [Fact]
     public void RunQuarter_TwoRouteOrders_SamePair_DifferentTypes_SameQuarterBatch_SecondRejected()
     {
         // M32: type-consistency has to be checked against what THIS batch
