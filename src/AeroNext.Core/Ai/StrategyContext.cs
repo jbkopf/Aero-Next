@@ -185,6 +185,14 @@ namespace AeroNext.Core.Ai;
 /// purchases: a lease request always resolves at the start of the next
 /// quarter, before any strategy decides. Null means no visibility -
 /// nothing counted as on order. Read through OnOrderFor.
+///
+/// PairsOpenedThisQuarter - pairs (QuarterEngine.NormalizedPairKey) an
+/// earlier step of this same quarter's decision already opened, set by
+/// AiToolkit.WithPairsOpenedBy. Every new-route search skips them as if
+/// already served (AiToolkit.ServedPairKeys): without it, an aircraft that
+/// arrived for a route opened it (AiToolkit.ActOnOrderReasons) and a later
+/// step opened the same pair again the other way round - a second route on
+/// one pair. Null before any step has opened anything.
 /// </summary>
 public sealed record StrategyContext(
     IReadOnlyList<Route> CurrentRoutes,
@@ -215,7 +223,8 @@ public sealed record StrategyContext(
     IReadOnlyDictionary<(string OriginId, string DestinationId), long>? LastQuarterTurnedAwayByRoute = null,
     IReadOnlyDictionary<(string OriginId, string DestinationId), IReadOnlyList<Competition.PairOffer>>? LastQuarterRivalOffersByPair = null,
     IReadOnlyDictionary<int, int>? IdleQuartersByUnitId = null,
-    IReadOnlyList<PendingAircraftOrder>? AircraftOnOrder = null)
+    IReadOnlyList<PendingAircraftOrder>? AircraftOnOrder = null,
+    IReadOnlySet<(string, string)>? PairsOpenedThisQuarter = null)
 {
     /// <summary>
     /// How many aircraft this airline has on order for <paramref name="purpose"/>

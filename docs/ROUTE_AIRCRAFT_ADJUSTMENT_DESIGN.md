@@ -158,6 +158,68 @@ notification, so they aren't surprised by it.
 > | Games with a winner / with a bankruptcy | 300 / 2 | 298 / 2 |
 >
 > Swap counts and reversals before were measured on 100 of the games.
+> One of the two games without a winner was a crash, found later (see
+> "One route per pair" below).
+>
+> **Aircraft retired without ever flying (2026-12-18).** Traced over 50
+> of those games: every one was shed by the long-idle rule (leases
+> returned after 4 idle quarters, obsolete owned aircraft sold after 8),
+> none in distress. Fixes, decided by the user:
+> - *Swap, then shrink (19% of them, a bug):* the reasons step swapped a
+>   route, then the management step's unprofitable-route loop shrank the
+>   same route that quarter. The shrink detached one of the brand-new
+>   aircraft. The management step now leaves alone any route an earlier
+>   step changed that quarter (`AdjustRouteOrder` or `RouteOrder`): no
+>   cut, shrink, closure or re-swap.
+> - *No slot when the aircraft arrives (22%):* a new route with an
+>   aircraft on order now claims its slots each quarter it waits
+>   (`AiToolkit.ReserveSlotsForRoutesOnOrder`, and at order time,
+>   `ClaimSlotsForNewRouteOrder`). The claim is weighed against the best
+>   other use of each slot-limited city on the route, and the slot goes to
+>   whichever is projected more profitable. Only uses that could take the
+>   slot this quarter compete: an idle aircraft added to a route through
+>   the city, or a new route there flown by an idle aircraft. The first
+>   version also let uses that first need a bought or leased aircraft win.
+>   Those can't take the slot before that aircraft arrives, so 89% of
+>   claims stood aside and the slot went to whatever step ran next. Now
+>   75% of claims reserve. City-wide capacity is shared, so a rival can
+>   still take a claimed slot between quarters. A claim only binds this
+>   airline.
+>
+> **One route per pair.** Routes are keyed by direction in the engine.
+> After an arrived aircraft opened IST-DXB, a later step in the same
+> quarter opened DXB-IST with a spare aircraft of another type: two
+> routes on one pair, and a QA-harness crash. Now:
+> - the engine rejects a `RouteOrder` flown the other way round from a
+>   route already served or opened earlier that quarter;
+> - every strategy counts pairs opened earlier in the quarter as served
+>   (`StrategyContext.PairsOpenedThisQuarter`, `AiToolkit.WithPairsOpenedBy`,
+>   `ServedPairKeys`);
+> - Domestic's idle-aircraft branch now reserves the aircraft it uses,
+>   like every other branch. Without that, the toolkit's
+>   stranded-aircraft rule read it as spare once its pair counted as
+>   served.
+>
+> Measured on the same 300-game Hard sweep, against order reasons:
+>
+> | | Order reasons | These fixes |
+> |---|---|---|
+> | Delivered aircraft in service the quarter they arrive | 91.6% | 94.6% |
+> | Mean wait from delivery to service | 0.30 q | 0.21 q |
+> | Never-flown per 1,000 airline-quarters, all | 10.2 | 9.4 |
+> | ...ordered for a swap | 4.5 | 2.7 |
+> | ...ordered for a new route | 4.3 | 5.4 |
+> | ...ordered for growth | 1.4 | 1.3 |
+> | Idle share of the fleet | 6.5% | 6.2% |
+> | Type swaps per 100 airline-quarters | 59.8 | 67.9 |
+> | Average winning quarter | 120.6 | 125.5 |
+> | Games with a winner / with a bankruptcy / crashed | 298 / 2 / 1 | 300 / 3 / 0 |
+>
+> On the 50 traced games, rejected route orders fell from 252 to 98.
+>
+> **Open:** new-route aircraft retired unflown rose. On arrival they now
+> mostly find no slot (rivals took the shared capacity) or the route no
+> longer profitable, about a quarter each.
 >
 > **Open:** swaps doubled. Swaps the AI used to lose, when another step
 > took the delivered aircraft, now finish, and an arrived swap only has

@@ -94,8 +94,11 @@ public class FullGameRunnerCampaignTests
         // short-haul demand. Re-picked again (2 -> 13, 31 swaps) when
         // aircraft started carrying the reason they were ordered for
         // (AircraftPurpose): seed 2's game now ends at quarter 34, before
-        // any swap.
-        const int seed = 13;
+        // any swap. Re-picked again (13 -> 39, 20 swaps over 66 quarters)
+        // when routes on order started keeping their slots and a pair
+        // opened earlier in a quarter stopped being opened again: seed
+        // 13's game now ends at quarter 39, before any swap.
+        const int seed = 39;
         var result = Run(SweepSeats(seed), seed, quarters: 244);
 
         Assert.True(result.Success, string.Join("; ", result.Violations.Select(v => $"Q{v.Quarter} {v.AirlineName}: {v.Description}")));

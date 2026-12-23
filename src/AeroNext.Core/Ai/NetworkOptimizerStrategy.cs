@@ -231,6 +231,7 @@ public sealed class NetworkOptimizerStrategy : IAiStrategy
         // Aircraft that arrived for a reason go to it before anything else
         // (AiToolkit.ActOnOrderReasons).
         AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent, AiToolkit.HomeRegionOnly(context));
+        context = AiToolkit.WithPairsOpenedBy(context, orders); // pairs opened so far count as served from here on
 
         // 1. A marketing campaign, if one is estimated to pay for itself -
         // first claim on the budget, unlike the other strategies (which
@@ -280,6 +281,7 @@ public sealed class NetworkOptimizerStrategy : IAiStrategy
         // enableSustainedSingleAircraftClosure: true - see AiToolkit's own
         // SustainedSingleAircraftClosureThreshold doc comment for why, and
         // this class's own doc comment for the real evidence chain.
+        context = AiToolkit.WithPairsOpenedBy(context, orders);
         AiToolkit.ApplyManagementToolkit(context, orders, reservedUnitIds, spent, enableSustainedSingleAircraftClosure: true, enableReactiveTypeSwap: true, enableProactiveTypeSwap: true);
 
         return orders;
