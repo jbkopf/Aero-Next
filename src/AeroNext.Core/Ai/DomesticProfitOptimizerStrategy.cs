@@ -1,5 +1,6 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Finance;
+using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
 using AeroNext.Core.World;
 
@@ -162,6 +163,11 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
         var spent = 0;
         var validOriginCityIds = AiToolkit.ValidOriginCityIds(context);
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent, AiToolkit.HomeRegionOnly(context));
+        context = AiToolkit.WithPairsOpenedBy(context, orders); // pairs opened so far count as served from here on
+
         var domesticRouteCount = context.CurrentRoutes
             .Count(r => r.Origin.Region == context.HomeRegion && r.Destination.Region == context.HomeRegion);
 
@@ -178,7 +184,9 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
             if (idleBest is not null && AiToolkit.TryOrientFromValidOrigin(idleBest.Value.Pair, validOriginCityIds, out var origin, out var destination))
             {
                 var stops = AiToolkit.OrientStops(idleBest.Value.Pair, origin, idleBest.Value.Stops);
+                var idleUnit = QuarterEngine.IdleUnitsForRoute(context.OwnFleet, idleBest.Value.Aircraft, origin, destination).First(u => !reservedUnitIds.Contains(u.Id));
                 orders.Add(new RouteOrder(origin, destination, idleBest.Value.Aircraft, stops));
+                reservedUnitIds.Add(idleUnit.Id); // taken: later steps (the toolkit's stranded-aircraft retire) must not count it spare
                 BaselineAi.ReserveSlots(origin, destination, slotsReservedByCity, stops);
                 AiToolkit.ReserveCityWideSlots(origin, destination, citySpendReservedByCity);
                 spent += 1;
@@ -208,21 +216,35 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
                 var oriented = bestOrdered is not null && AiToolkit.TryOrientFromValidOrigin(bestOrdered.Value.Pair, validOriginCityIds, out var newOrigin, out var newDestination)
                     ? (Origin: newOrigin, Destination: newDestination)
                     : ((City Origin, City Destination)?)null;
+                var purpose = oriented is null ? null : new AircraftPurpose(AircraftPurposeKind.NewRoute, oriented.Value.Origin, oriented.Value.Destination);
+
+                // One already on order for this pair opens it when it
+                // arrives (AiToolkit.ActOnOrderReasons) - don't order another.
+                if (purpose is not null && context.InHandOrOnOrderFor(purpose) > 0)
+                {
+                    oriented = null;
+                }
 
                 if (bestOrdered is not null && oriented is not null && context.AvailableCash is not null
+                    && AiToolkit.CanPurchase(context, bestOrdered.Value.Aircraft)
                     && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(bestOrdered.Value.Aircraft)))
                 {
-                    orders.Add(new AircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1));
+                    orders.Add(new AircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1, purpose));
+                    AiToolkit.ClaimSlotsForNewRouteOrder(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity,
+                        oriented.Value.Origin, oriented.Value.Destination, bestOrdered.Value.Aircraft, AiToolkit.OrientStops(bestOrdered.Value.Pair, oriented.Value.Origin, bestOrdered.Value.Stops));
                     spent += 1;
                 }
-                else if (bestOrdered is not null && oriented is not null && spent + 1 <= context.ActionCap)
+                else if (bestOrdered is not null && oriented is not null && spent + 1 <= context.ActionCap
+                    && AiToolkit.CanLease(context, bestOrdered.Value.Aircraft))
                 {
                     // Leasing resolves next quarter now (two-phase,
                     // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it
-                    // alone, 1 action, no paired RouteOrder yet. Once
-                    // delivered it shows up idle and a later quarter's own
-                    // re-evaluation opens the pair.
-                    orders.Add(new LeaseAircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1));
+                    // alone, 1 action, no paired RouteOrder yet. Its slots
+                    // are claimed now if it's their best use, and once
+                    // delivered ActOnOrderReasons opens the pair.
+                    orders.Add(new LeaseAircraftOrder(bestOrdered.Value.Aircraft, Quantity: 1, purpose));
+                    AiToolkit.ClaimSlotsForNewRouteOrder(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity,
+                        oriented.Value.Origin, oriented.Value.Destination, bestOrdered.Value.Aircraft, AiToolkit.OrientStops(bestOrdered.Value.Pair, oriented.Value.Origin, bestOrdered.Value.Stops));
                     spent += 1;
                 }
             }
@@ -253,6 +275,7 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
         // close/raise/cut, retire, pay down debt, hire. Never
         // region-filtered - managing what's already there is sound
         // regardless of how it got there.
+        context = AiToolkit.WithPairsOpenedBy(context, orders);
         AiToolkit.ApplyManagementToolkit(context, orders, reservedUnitIds, spent);
 
         return orders;
@@ -334,9 +357,7 @@ public sealed class DomesticProfitOptimizerStrategy : IAiStrategy
         StrategyContext context, IReadOnlyList<AircraftType> candidateTypes, IReadOnlySet<string> validOriginCityIds,
         Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity)
     {
-        var served = context.CurrentRoutes
-            .SelectMany(r => new[] { (r.Origin.Id, r.Destination.Id), (r.Destination.Id, r.Origin.Id) })
-            .ToHashSet();
+        var served = AiToolkit.ServedPairKeys(context);
         var recentlyClosed = AiToolkit.RecentlyClosedPairKeys(context, AiToolkit.ReopenCooldownQuarters);
 
         var domesticPairs = context.DemandModel.AllPairs(context.AllCities)

@@ -181,7 +181,24 @@ public class BriefingGeneratorTests
 
         var changed = Assert.Single(briefing.Where(i => i.Kind == ExceptionKind.RouteAircraftTypeChanged));
         Assert.Contains("a-b", changed.Message);
-        Assert.Contains("capacity reset to 1", changed.Message);
+        Assert.Contains("now 1 aircraft (was 1)", changed.Message);
+    }
+
+    [Fact]
+    public void Generate_AdjustRouteOrderKeepingSeveralAircraft_ReportsOldAndNewCount()
+    {
+        var a = MakeCity("a", 0, 0, 50);
+        var b = MakeCity("b", 1, 1, 50);
+        var cities = new[] { a, b };
+        var grow = new QuarterOrder[] { new RouteOrder(a, b, Aircraft), new RouteOrder(a, b, Aircraft), new RouteOrder(a, b, Aircraft) };
+
+        var quarter1 = QuarterEngine.RunQuarter(1, Array.Empty<Route>(), QuarterEngine.BaseActionCap, grow, cities, DemandModel);
+        var quarter2 = QuarterEngine.RunQuarter(2, quarter1.Routes, quarter1.ActionCap, new[] { new AdjustRouteOrder(a, b, BigAircraft, AircraftCount: 2) }, cities, DemandModel);
+
+        var briefing = BriefingGenerator.Generate(quarter1, quarter2);
+
+        var changed = Assert.Single(briefing.Where(i => i.Kind == ExceptionKind.RouteAircraftTypeChanged));
+        Assert.Contains("now 2 aircraft (was 3)", changed.Message);
     }
 
     [Fact]

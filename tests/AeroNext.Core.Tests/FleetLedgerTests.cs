@@ -1,5 +1,6 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Fleet;
+using AeroNext.Core.World;
 using Xunit;
 
 namespace AeroNext.Core.Tests;
@@ -137,5 +138,21 @@ public class FleetLedgerTests
     {
         Assert.Empty(AirlineFleet.Empty.Units);
         Assert.Equal(1, AirlineFleet.Empty.NextUnitId);
+    }
+
+    [Fact]
+    public void ApplyDelivery_CarriesTheReason_AssignClearsIt()
+    {
+        var x = new City("x", "X", Region.NorthAmerica, 0, 0, 50, false, null, null);
+        var y = new City("y", "Y", Region.NorthAmerica, 1, 1, 50, false, null, null);
+        var purpose = new AircraftPurpose(AircraftPurposeKind.GrowRoute, x, y);
+        var delivery = new AircraftDelivery(new Airline("A", Array.Empty<Route>()), new AircraftType("t", "Test", Seats: 100), Quantity: 2, DeliveredQuarter: 1, purpose);
+
+        var fleet = FleetLedger.ApplyDelivery(AirlineFleet.Empty, delivery, FleetOwnershipMode.Owned);
+        var assigned = FleetLedger.Assign(fleet, 1, "x-y");
+
+        Assert.All(fleet.Units, u => Assert.Equal(purpose, u.Purpose));
+        Assert.Null(assigned.Units.Single(u => u.Id == 1).Purpose);
+        Assert.Equal(purpose, assigned.Units.Single(u => u.Id == 2).Purpose);
     }
 }

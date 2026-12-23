@@ -1,3 +1,4 @@
+using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
 
 namespace AeroNext.Core.Ai;
@@ -108,13 +109,20 @@ public sealed class DistressStrategy : IAiStrategy
     {
         var orders = new List<QuarterOrder>();
         var reservedUnitIds = new HashSet<int>();
+        var spent = 0;
+
+        // An aircraft that arrived to re-fleet a route still does that -
+        // re-fleeting is the one route change a distressed airline makes.
+        // Every other reason is released for the toolkit's own handling.
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, new Dictionary<string, int>(), new Dictionary<string, int>(), ref spent,
+            p => p.Kind == AircraftPurposeKind.TypeSwap);
 
         // No growth phase at all - see this class's own doc comment.
         // enableSustainedSingleAircraftClosure: true matches
         // NetworkOptimizerStrategy's own choice (see the doc comment's
         // real evidence for why every other strategy's own false is wrong
         // to inherit here).
-        AiToolkit.ApplyManagementToolkit(context, orders, reservedUnitIds, spentBeforeToolkit: 0, enableSustainedSingleAircraftClosure: true,
+        AiToolkit.ApplyManagementToolkit(context, orders, reservedUnitIds, spentBeforeToolkit: spent, enableSustainedSingleAircraftClosure: true,
             enableReactiveTypeSwap: true, enableProactiveTypeSwap: false, allowTypeSwapLeaseOrBuy: false);
 
         return orders;

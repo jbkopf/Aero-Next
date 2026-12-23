@@ -169,6 +169,30 @@ namespace AeroNext.Core.Ai;
 /// caller that never computed a real restriction list) falls back to
 /// EraAvailableTypes at each read site - byte-identical to before this
 /// field existed, not a silent "nothing is purchasable" reading.
+///
+/// Idle-fleet cleanup: IdleQuartersByUnitId - how many consecutive
+/// quarter-ends each of this airline's own units has sat idle (see
+/// Fleet.IdleStreaks), maintained by the real loop. Null (no tracking)
+/// means the long-idle return/retire rule in
+/// AiToolkit.ApplyManagementToolkit never fires - the same permissive
+/// default every field here uses.
+///
+/// Orders-on-hand follow-up (2026-11-25): AircraftOnOrder - this
+/// airline's own purchases not yet delivered (AircraftOrderBoard.OrdersOf),
+/// each with the reason it was placed (AircraftPurpose), so a strategy
+/// counts aircraft already coming for a need instead of ordering for that
+/// need again every quarter a production line keeps it waiting. Only
+/// purchases: a lease request always resolves at the start of the next
+/// quarter, before any strategy decides. Null means no visibility -
+/// nothing counted as on order. Read through OnOrderFor.
+///
+/// PairsOpenedThisQuarter - pairs (QuarterEngine.NormalizedPairKey) an
+/// earlier step of this same quarter's decision already opened, set by
+/// AiToolkit.WithPairsOpenedBy. Every new-route search skips them as if
+/// already served (AiToolkit.ServedPairKeys): without it, an aircraft that
+/// arrived for a route opened it (AiToolkit.ActOnOrderReasons) and a later
+/// step opened the same pair again the other way round - a second route on
+/// one pair. Null before any step has opened anything.
 /// </summary>
 public sealed record StrategyContext(
     IReadOnlyList<Route> CurrentRoutes,
@@ -197,8 +221,31 @@ public sealed record StrategyContext(
     IReadOnlyList<AircraftType>? PurchasableTypes = null,
     IReadOnlyList<AircraftType>? LeasableTypes = null,
     IReadOnlyDictionary<(string OriginId, string DestinationId), long>? LastQuarterTurnedAwayByRoute = null,
-    IReadOnlyDictionary<(string OriginId, string DestinationId), IReadOnlyList<Competition.PairOffer>>? LastQuarterRivalOffersByPair = null)
+    IReadOnlyDictionary<(string OriginId, string DestinationId), IReadOnlyList<Competition.PairOffer>>? LastQuarterRivalOffersByPair = null,
+    IReadOnlyDictionary<int, int>? IdleQuartersByUnitId = null,
+    IReadOnlyList<PendingAircraftOrder>? AircraftOnOrder = null,
+    IReadOnlySet<(string, string)>? PairsOpenedThisQuarter = null)
 {
+    /// <summary>
+    /// How many aircraft this airline has on order for <paramref name="purpose"/>
+    /// (the same reason for the same route, AircraftPurpose.IsSameAs) and not
+    /// yet delivered - only of <paramref name="type"/> when given. 0 without
+    /// AircraftOnOrder.
+    /// </summary>
+    public int OnOrderFor(AircraftPurpose purpose, AircraftType? type = null) =>
+        AircraftOnOrder?
+            .Where(o => o.Purpose is not null && o.Purpose.IsSameAs(purpose) && (type is null || o.Type.Id == type.Id))
+            .Sum(o => o.Quantity) ?? 0;
+
+    /// <summary>
+    /// How many aircraft this airline has for <paramref name="purpose"/>,
+    /// arrived (idle, still carrying that reason) or still on order
+    /// (OnOrderFor). Above 0 means that job is already under way: a strategy
+    /// waits for it rather than ordering for the same route again.
+    /// </summary>
+    public int InHandOrOnOrderFor(AircraftPurpose purpose) =>
+        OwnFleet.Idle.Count(u => u.Purpose is not null && u.Purpose.IsSameAs(purpose)) + OnOrderFor(purpose);
+
     /// <summary>Aircraft types this airline could newly purchase right now - PurchasableTypes when a real restricted list was computed, EraAvailableTypes otherwise.</summary>
     public IReadOnlyList<AircraftType> PurchasableOrEraTypes => PurchasableTypes ?? EraAvailableTypes;
 

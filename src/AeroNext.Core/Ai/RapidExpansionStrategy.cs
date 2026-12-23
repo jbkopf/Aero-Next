@@ -1,5 +1,6 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Finance;
+using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
 using AeroNext.Core.World;
 
@@ -135,6 +136,11 @@ public sealed class RapidExpansionStrategy : IAiStrategy
         var validOriginCityIds = AiToolkit.ValidOriginCityIds(context);
         var stopPaths = new StopPathFinder(context.AllCities);
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent);
+        context = AiToolkit.WithPairsOpenedBy(context, orders); // pairs opened so far count as served from here on
+
         // 1. New pair first, cross-region preferred - the inversion from
         // BaselineAi's own order. A gateway already won but not yet built
         // out takes priority over chasing a fresh one - see
@@ -170,7 +176,7 @@ public sealed class RapidExpansionStrategy : IAiStrategy
             {
                 var aircraft = idleBest.Value.Aircraft;
                 var stops = AiToolkit.OrientStops(idleBest.Value.Pair, origin, idleBest.Value.Stops);
-                var idleUnit = context.OwnFleet.Idle.Where(u => u.Type.Id == aircraft.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).First();
+                var idleUnit = QuarterEngine.IdleUnitsForRoute(context.OwnFleet, aircraft, origin, destination).First(u => !reservedUnitIds.Contains(u.Id));
                 orders.Add(new RouteOrder(origin, destination, aircraft, stops));
                 reservedUnitIds.Add(idleUnit.Id);
                 BaselineAi.ReserveSlots(origin, destination, slotsReservedByCity, stops);
@@ -201,22 +207,33 @@ public sealed class RapidExpansionStrategy : IAiStrategy
                 var oriented = bestUnserved is not null && AiToolkit.TryOrientFromValidOrigin(bestUnserved, validOriginCityIds, out var newOrigin, out var newDestination)
                     ? (Origin: newOrigin, Destination: newDestination)
                     : ((City Origin, City Destination)?)null;
+                var purpose = oriented is null ? null : new AircraftPurpose(AircraftPurposeKind.NewRoute, oriented.Value.Origin, oriented.Value.Destination);
+
+                // One already on order for this pair opens it when it
+                // arrives (AiToolkit.ActOnOrderReasons) - don't order another.
+                if (purpose is not null && context.InHandOrOnOrderFor(purpose) > 0)
+                {
+                    oriented = null;
+                }
 
                 if (bestAircraft is not null && oriented is not null
+                    && AiToolkit.CanPurchase(context, bestAircraft)
                     && context.AvailableCash is not null && FinancialState.CanAfford(context.AvailableCash.Value, ComfortableOrderCost(bestAircraft)))
                 {
-                    orders.Add(new AircraftOrder(bestAircraft, Quantity: 1));
+                    orders.Add(new AircraftOrder(bestAircraft, Quantity: 1, purpose));
+                    ClaimSlotsForNewRoute(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, oriented.Value, bestAircraft, stopPaths);
                     spent += 1;
                 }
-                else if (bestAircraft is not null && oriented is not null && spent + 1 <= context.ActionCap)
+                else if (bestAircraft is not null && oriented is not null && spent + 1 <= context.ActionCap
+                    && AiToolkit.CanLease(context, bestAircraft))
                 {
                     // Leasing resolves next quarter now (two-phase,
                     // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it
-                    // alone, 1 action, no paired RouteOrder yet. Once
-                    // delivered it shows up idle and a later quarter's
-                    // own re-evaluation opens the pair via this same
-                    // step's idle-fleet path above.
-                    orders.Add(new LeaseAircraftOrder(bestAircraft, Quantity: 1));
+                    // alone, 1 action, no paired RouteOrder yet. Its slots
+                    // are claimed now if it's their best use, and once
+                    // delivered ActOnOrderReasons opens the pair.
+                    orders.Add(new LeaseAircraftOrder(bestAircraft, Quantity: 1, purpose));
+                    ClaimSlotsForNewRoute(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, oriented.Value, bestAircraft, stopPaths);
                     spent += 1;
                 }
             }
@@ -267,12 +284,25 @@ public sealed class RapidExpansionStrategy : IAiStrategy
         AiToolkit.ApplyMarketingCampaign(context, orders, ref spent);
 
         // 5. Shared toolkit - unchanged from DomesticProfitOptimizerStrategy's own use of it.
+        context = AiToolkit.WithPairsOpenedBy(context, orders);
         AiToolkit.ApplyManagementToolkit(context, orders, reservedUnitIds, spent);
 
         return orders;
     }
 
     private static Money ComfortableOrderCost(AircraftType type) => type.Cost * CashComfortMultiplier;
+
+    /// <summary>Claims the slots for a new route this step just acquired an aircraft for (AiToolkit.ClaimSlotsForNewRouteOrder), over the same shortest path BestFittingProfitableType priced.</summary>
+    private static void ClaimSlotsForNewRoute(
+        StrategyContext context, HashSet<int> reservedUnitIds, IReadOnlySet<string> validOriginCityIds,
+        Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity,
+        (City Origin, City Destination) route, AircraftType aircraft, StopPathFinder stopPaths)
+    {
+        if (stopPaths.ShortestStops(route.Origin, route.Destination, aircraft.RangeKm) is { } stops)
+        {
+            AiToolkit.ClaimSlotsForNewRouteOrder(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, route.Origin, route.Destination, aircraft, stops);
+        }
+    }
 
     /// <summary>
     /// Mirrors BaselineAi.FindBestUnservedPairUsingIdleFleet's shape, but
@@ -373,9 +403,7 @@ public sealed class RapidExpansionStrategy : IAiStrategy
         StrategyContext context, AircraftType aircraft, IReadOnlySet<string> validOriginCityIds,
         Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity, StopPathFinder stopPaths)
     {
-        var served = context.CurrentRoutes
-            .SelectMany(r => new[] { (r.Origin.Id, r.Destination.Id), (r.Destination.Id, r.Origin.Id) })
-            .ToHashSet();
+        var served = AiToolkit.ServedPairKeys(context);
         var recentlyClosed = AiToolkit.RecentlyClosedPairKeys(context, AiToolkit.ReopenCooldownQuarters);
         // M64: cheap (context.CurrentRoutes is a handful of routes, not
         // the O(cities^2) scale NetworkPlanner's own M62 precompute cares
@@ -458,9 +486,7 @@ public sealed class RapidExpansionStrategy : IAiStrategy
         StrategyContext context, IReadOnlySet<string> validOriginCityIds,
         Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity, StopPathFinder stopPaths)
     {
-        var served = context.CurrentRoutes
-            .SelectMany(r => new[] { (r.Origin.Id, r.Destination.Id), (r.Destination.Id, r.Origin.Id) })
-            .ToHashSet();
+        var served = AiToolkit.ServedPairKeys(context);
         var recentlyClosed = AiToolkit.RecentlyClosedPairKeys(context, AiToolkit.ReopenCooldownQuarters);
         var alreadyPursued = AiToolkit.CitiesAlreadyPursuedForNegotiation(context);
         var types = context.OwnFleet.Idle.Select(u => u.Type)

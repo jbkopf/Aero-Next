@@ -1,6 +1,7 @@
 using AeroNext.Core.Airlines;
 using AeroNext.Core.Competition;
 using AeroNext.Core.Finance;
+using AeroNext.Core.Fleet;
 using AeroNext.Core.Turns;
 using AeroNext.Core.World;
 
@@ -447,9 +448,7 @@ public static class AiToolkit
         StrategyContext context, IReadOnlySet<int> reservedUnitIds, IReadOnlySet<string> validOriginCityIds, Func<PairDemand, bool> regionFilter,
         Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity, bool requireStopSlots)
     {
-        var served = context.CurrentRoutes
-            .SelectMany(r => new[] { (r.Origin.Id, r.Destination.Id), (r.Destination.Id, r.Origin.Id) })
-            .ToHashSet();
+        var served = ServedPairKeys(context);
         var recentlyClosed = RecentlyClosedPairKeys(context, ReopenCooldownQuarters);
         var idleTypeIds = context.OwnFleet.Idle
             .Where(u => !reservedUnitIds.Contains(u.Id))
@@ -775,28 +774,368 @@ public static class AiToolkit
             return;
         }
 
+        var purpose = new AircraftPurpose(AircraftPurposeKind.NewRoute, origin, destination);
+
         if (best.Value.UsesIdleUnit)
         {
-            var idleUnit = context.OwnFleet.Idle.Where(u => u.Type.Id == best.Value.Aircraft.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).First();
+            var idleUnit = QuarterEngine.IdleUnitsForRoute(context.OwnFleet, best.Value.Aircraft, origin, destination).First(u => !reservedUnitIds.Contains(u.Id));
             orders.Add(new RouteOrder(origin, destination, best.Value.Aircraft, stops.Value));
             reservedUnitIds.Add(idleUnit.Id);
             BaselineAi.ReserveSlots(origin, destination, slotsReservedByCity, stops.Value);
             ReserveCityWideSlots(origin, destination, citySpendReservedByCity);
             spent += 1;
         }
-        else
+        else if (context.InHandOrOnOrderFor(purpose) == 0) // one already acquired for this route opens it (ActOnOrderReasons)
         {
             // Leasing resolves next quarter now (two-phase,
             // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it alone, 1
-            // action, no paired RouteOrder yet (and so no slot/city-room
-            // claim this quarter either - the pair isn't opening this
-            // quarter). Once delivered it shows up idle and a later
-            // quarter's own re-evaluation opens the pair via the
-            // UsesIdleUnit branch above.
-            orders.Add(new LeaseAircraftOrder(best.Value.Aircraft, Quantity: 1));
+            // action, no paired RouteOrder yet. Its slots are claimed now
+            // if it's their best use (ClaimSlotsForNewRouteOrder), and once
+            // delivered ActOnOrderReasons opens the pair.
+            orders.Add(new LeaseAircraftOrder(best.Value.Aircraft, Quantity: 1, purpose));
+            ClaimSlotsForNewRouteOrder(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, origin, destination, best.Value.Aircraft, stops.Value);
             spent += 1;
         }
     }
+
+    /// <summary>
+    /// Order reasons (docs/ROUTE_AIRCRAFT_ADJUSTMENT_DESIGN.md): every
+    /// strategy's first step, before it opens, grows or re-fleets any
+    /// route. Each idle aircraft that arrived with a reason
+    /// (FleetUnit.Purpose) has that reason re-checked against this
+    /// quarter's network:
+    /// <list type="bullet">
+    /// <item>Still valid, with an action to spare - acted on: the swap,
+    /// growth or new route it was acquired for is ordered, 1 action each.</item>
+    /// <item>Still valid, no action left (or a swap still waiting for the
+    /// rest of its aircraft on order) - held: reserved so no other step
+    /// takes it, and acted on in a later quarter.</item>
+    /// <item>No longer valid - released: left unreserved, an ordinary idle
+    /// aircraft every other step may use. A reason only ever gives
+    /// priority; it never parks an aircraft.</item>
+    /// </list>
+    /// Reasons are taken oldest aircraft first. <paramref name="accepts"/>
+    /// is the strategy's own limit on what it will act on (a home-region-only
+    /// strategy never opens abroad; a distressed airline only re-fleets) -
+    /// a reason it rejects is released.
+    /// </summary>
+    public static void ActOnOrderReasons(
+        StrategyContext context, List<QuarterOrder> orders, HashSet<int> reservedUnitIds,
+        Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity, ref int spent,
+        Func<AircraftPurpose, bool>? accepts = null)
+    {
+        var groups = context.OwnFleet.Idle
+            .Where(u => u.Purpose is not null && !reservedUnitIds.Contains(u.Id))
+            .GroupBy(u => (u.Purpose!.Kind, u.Purpose.PairKey, TypeId: u.Type.Id))
+            .Select(g => g.OrderBy(u => u.Id).ToList())
+            .OrderBy(units => units[0].Id)
+            .ToList();
+        var validOriginCityIds = ValidOriginCityIds(context);
+        IReadOnlyList<RouteLoad>? routeLoads = null;
+
+        foreach (var units in groups)
+        {
+            var purpose = units[0].Purpose!;
+            var type = units[0].Type;
+
+            if (accepts is not null && !accepts(purpose))
+            {
+                continue;
+            }
+
+            var route = context.CurrentRoutes.FirstOrDefault(r => QuarterEngine.NormalizedPairKey(r.Origin, r.Destination) == purpose.PairKey);
+            var spare = spent + 1 <= context.ActionCap;
+
+            switch (purpose.Kind)
+            {
+                case AircraftPurposeKind.TypeSwap:
+                {
+                    if (route is null || route.Aircraft.Id == type.Id
+                        || RecentlySwappedPairKeys(context, TypeSwapCooldownQuarters).Contains(purpose.PairKey)
+                        || SwapStops(route, type) is not { } stops)
+                    {
+                        break; // released: the route is gone, already flies this type, or was just re-fleeted another way
+                    }
+
+                    var pair = context.DemandModel.ForPair(route.Origin, route.Destination);
+
+                    if (EstimatedRealProfit(context, pair, type, requiresLease: false, stops) <= EstimatedRealProfit(context, pair, route.Aircraft, requiresLease: false, route.Stops))
+                    {
+                        break; // released: no longer an improvement on what the route flies
+                    }
+
+                    routeLoads ??= RouteEvaluator.EvaluateNetwork(context.CurrentRoutes, context.DemandModel);
+                    var load = routeLoads.First(l => ReferenceEquals(l.Route, route));
+                    var target = SwapTargetCount(context, load, type, stops);
+                    var available = QuarterEngine.IdleUnitsForRoute(context.OwnFleet, type, route.Origin, route.Destination)
+                        .Where(u => !reservedUnitIds.Contains(u.Id) && (u.Purpose is null || u.Purpose.PairKey == purpose.PairKey))
+                        .ToList();
+
+                    // The rest of this swap's aircraft are still on order:
+                    // wait for them rather than swap short.
+                    if (!spare || (available.Count < target && context.OnOrderFor(purpose, type) > 0))
+                    {
+                        reservedUnitIds.UnionWith(units.Select(u => u.Id));
+                        break;
+                    }
+
+                    var count = Math.Min(target, available.Count);
+                    orders.Add(new AdjustRouteOrder(route.Origin, route.Destination, type, stops, count));
+                    reservedUnitIds.UnionWith(available.Take(count).Select(u => u.Id));
+                    spent += 1;
+                    break;
+                }
+
+                case AircraftPurposeKind.GrowRoute:
+                {
+                    if (route is null || route.Aircraft.Id != type.Id
+                        || RecentlyShrunkPairKeys(context, GrowthCooldownQuarters).Contains(purpose.PairKey)
+                        || MarginalProfitOfAnotherAircraft(context, route, requiresLease: false).Cents <= 0
+                        || !BaselineAi.HasSlotAtEveryGateway(route.Origin, route.Destination, context.AvailableSlotsByCity, slotsReservedByCity, route.Stops)
+                        || !HasRoomAtEveryCity(route.Origin, route.Destination, context.CityWideSlotsRemaining, citySpendReservedByCity))
+                    {
+                        break; // released: the route is gone, changed type, was just shrunk, needs no more seats, or has no room
+                    }
+
+                    // One aircraft a quarter: the next one's worth is
+                    // re-checked once this one is flying.
+                    reservedUnitIds.UnionWith(units.Select(u => u.Id));
+
+                    if (spare)
+                    {
+                        orders.Add(new RouteOrder(route.Origin, route.Destination, type, route.Stops));
+                        BaselineAi.ReserveSlots(route.Origin, route.Destination, slotsReservedByCity, route.Stops);
+                        ReserveCityWideSlots(route.Origin, route.Destination, citySpendReservedByCity);
+                        spent += 1;
+                    }
+
+                    break;
+                }
+
+                case AircraftPurposeKind.NewRoute:
+                {
+                    var pair = context.DemandModel.ForPair(purpose.Origin, purpose.Destination);
+                    var canonicalStops = new StopPathFinder(context.AllCities).ShortestStops(pair.Origin, pair.Destination, type.RangeKm);
+
+                    if (route is not null
+                        || RecentlyClosedPairKeys(context, ReopenCooldownQuarters).Contains(purpose.PairKey)
+                        || !TryOrientFromValidOrigin(pair, validOriginCityIds, out var origin, out var destination)
+                        || canonicalStops is not { } stops
+                        || !CanOpenNow(context, pair, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, stops))
+                    {
+                        break; // released: already served, just closed, no longer reachable from the network, out of range, or no slot to open it
+                    }
+
+                    var connecting = ConnectingPassengersOpenedBy(context, new Route(pair.Origin, pair.Destination, type, 1, Stops: stops), ConnectionNetwork.Of(context));
+
+                    if (EstimatedRealProfit(context, pair, type, requiresLease: false, stops, connecting) < ProfitabilityFloor)
+                    {
+                        break; // released: no longer profitable
+                    }
+
+                    reservedUnitIds.UnionWith(units.Select(u => u.Id));
+
+                    if (spare)
+                    {
+                        var orientedStops = OrientStops(pair, origin, stops);
+                        orders.Add(new RouteOrder(origin, destination, type, orientedStops));
+                        BaselineAi.ReserveSlots(origin, destination, slotsReservedByCity, orientedStops);
+                        ReserveCityWideSlots(origin, destination, citySpendReservedByCity);
+                        spent += 1;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        ReserveSlotsForRoutesOnOrder(WithPairsOpenedBy(context, orders), reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, accepts);
+    }
+
+    /// <summary>
+    /// Slot claims (docs/ROUTE_AIRCRAFT_ADJUSTMENT_DESIGN.md, "Order
+    /// reasons"): a new route this airline has an aircraft on order for
+    /// needs its slots free when the aircraft arrives. Each quarter it's
+    /// waiting, its projected profit is weighed against the best other use
+    /// this airline has for the same slot - another aircraft on one of its
+    /// routes through that city (MarginalProfitOfAnotherAircraft), or
+    /// another new route there (the same priced candidates
+    /// FindMostProfitablePair weighs). When the waiting route is projected
+    /// at least as profitable, its slots are reserved for this quarter's
+    /// remaining steps; otherwise they're left for the better use, and the
+    /// aircraft is released on arrival if its route can't open. Waiting
+    /// routes are weighed most profitable first. Only slot-limited cities
+    /// count - gateway slots (City.GateCapacity) and city-wide capacity
+    /// (City.AutoCapacity) - and only when the route could open now.
+    /// </summary>
+    private static void ReserveSlotsForRoutesOnOrder(
+        StrategyContext context, IReadOnlySet<int> reservedUnitIds, IReadOnlySet<string> validOriginCityIds,
+        Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity, Func<AircraftPurpose, bool>? accepts)
+    {
+        if (context.AircraftOnOrder is null || (context.AvailableSlotsByCity is null && context.CityWideSlotsRemaining is null))
+        {
+            return;
+        }
+
+        var served = ServedPairKeys(context); // including any this quarter's reasons just opened
+        var stopPaths = new StopPathFinder(context.AllCities);
+        var network = ConnectionNetwork.Of(context);
+        var claims = new List<(City Origin, City Destination, StopList Stops, Money Profit, IReadOnlyList<City> Limited, (string, string) PairKey)>(); // stops read from Origin
+
+        foreach (var order in context.AircraftOnOrder
+            .Where(o => o.Purpose is { Kind: AircraftPurposeKind.NewRoute } && (accepts is null || accepts(o.Purpose)))
+            .GroupBy(o => o.Purpose!.PairKey)
+            .Select(g => g.First())
+            .OrderBy(o => o.Purpose!.PairKey.Item1, StringComparer.Ordinal)
+            .ThenBy(o => o.Purpose!.PairKey.Item2, StringComparer.Ordinal))
+        {
+            var purpose = order.Purpose!;
+            var pair = context.DemandModel.ForPair(purpose.Origin, purpose.Destination);
+
+            if (served.Contains(purpose.PairKey)
+                || !TryOrientFromValidOrigin(pair, validOriginCityIds, out var origin, out var destination)
+                || stopPaths.ShortestStops(pair.Origin, pair.Destination, order.Type.RangeKm) is not { } stops)
+            {
+                continue;
+            }
+
+            if (SlotClaimFor(context, pair, origin, destination, order.Type, stops, network) is { } claim)
+            {
+                claims.Add(claim);
+            }
+        }
+
+        foreach (var claim in claims.OrderByDescending(c => c.Profit.Cents).ThenBy(c => c.PairKey.Item1, StringComparer.Ordinal).ThenBy(c => c.PairKey.Item2, StringComparer.Ordinal))
+        {
+            ReserveClaimIfBestUse(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, claim);
+        }
+    }
+
+    /// <summary>
+    /// Slot claims at order time: the quarter a new-route aircraft is
+    /// acquired (bought or leased), its route's slots are weighed and
+    /// reserved exactly as ReserveSlotsForRoutesOnOrder does in later
+    /// quarters, so the same quarter's remaining steps don't hand the slot
+    /// to something less profitable before the aircraft arrives.
+    /// <paramref name="stops"/> are read from <paramref name="origin"/>.
+    /// </summary>
+    public static void ClaimSlotsForNewRouteOrder(
+        StrategyContext context, IReadOnlySet<int> reservedUnitIds, IReadOnlySet<string> validOriginCityIds,
+        Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity,
+        City origin, City destination, AircraftType type, StopList stops)
+    {
+        if (context.AvailableSlotsByCity is null && context.CityWideSlotsRemaining is null)
+        {
+            return;
+        }
+
+        var pair = context.DemandModel.ForPair(origin, destination);
+        var canonicalStops = OrientStops(pair, origin, stops); // reversing is its own inverse
+
+        if (SlotClaimFor(context, pair, origin, destination, type, canonicalStops, ConnectionNetwork.Of(context)) is { } claim)
+        {
+            ReserveClaimIfBestUse(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, claim);
+        }
+    }
+
+    /// <summary>A waiting new route's slot claim: its slot-limited cities and projected profit, or null when it has none or isn't profitable. <paramref name="stops"/> are in the pair's canonical direction.</summary>
+    private static (City Origin, City Destination, StopList Stops, Money Profit, IReadOnlyList<City> Limited, (string, string) PairKey)? SlotClaimFor(
+        StrategyContext context, PairDemand pair, City origin, City destination, AircraftType type, StopList stops, ConnectionNetwork network)
+    {
+        var orientedStops = OrientStops(pair, origin, stops);
+        var limited = RoutePath.Cities(origin, orientedStops, destination)
+            .Where(c => (c.GateCapacity is not null && context.AvailableSlotsByCity is not null) || (c.AutoCapacity is not null && context.CityWideSlotsRemaining is not null))
+            .ToList();
+
+        if (limited.Count == 0)
+        {
+            return null;
+        }
+
+        var connecting = ConnectingPassengersOpenedBy(context, new Route(pair.Origin, pair.Destination, type, 1, Stops: stops), network);
+        var profit = EstimatedRealProfit(context, pair, type, requiresLease: false, stops, connecting);
+
+        return profit >= ProfitabilityFloor
+            ? (origin, destination, orientedStops, profit, limited, QuarterEngine.NormalizedPairKey(origin, destination))
+            : null;
+    }
+
+    /// <summary>Reserves a claim's slots when they're still free and the claim is projected at least as profitable as the best other use of every slot-limited city on it (BestOtherUseOfSlot).</summary>
+    private static void ReserveClaimIfBestUse(
+        StrategyContext context, IReadOnlySet<int> reservedUnitIds, IReadOnlySet<string> validOriginCityIds,
+        Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity,
+        (City Origin, City Destination, StopList Stops, Money Profit, IReadOnlyList<City> Limited, (string, string) PairKey) claim)
+    {
+        if (!BaselineAi.HasSlotAtEveryGateway(claim.Origin, claim.Destination, context.AvailableSlotsByCity, slotsReservedByCity, claim.Stops)
+            || !HasRoomAtEveryCity(claim.Origin, claim.Destination, context.CityWideSlotsRemaining, citySpendReservedByCity))
+        {
+            return; // no slot left to keep
+        }
+
+        var bestOtherUse = claim.Limited.Max(city => BestOtherUseOfSlot(context, reservedUnitIds, validOriginCityIds, slotsReservedByCity, citySpendReservedByCity, city, claim.PairKey));
+
+        if (claim.Profit.Cents >= bestOtherUse)
+        {
+            BaselineAi.ReserveSlots(claim.Origin, claim.Destination, slotsReservedByCity, claim.Stops);
+            ReserveCityWideSlots(claim.Origin, claim.Destination, citySpendReservedByCity);
+        }
+    }
+
+    /// <summary>The most profitable other use this airline has for a slot at <paramref name="city"/> this quarter (ReserveSlotsForRoutesOnOrder), in cents: an idle aircraft added to a route through it, or a new route to or from it flown by an idle aircraft. 0 when none is profitable.</summary>
+    private static long BestOtherUseOfSlot(
+        StrategyContext context, IReadOnlySet<int> reservedUnitIds, IReadOnlySet<string> validOriginCityIds,
+        Dictionary<string, int> slotsReservedByCity, Dictionary<string, int> citySpendReservedByCity, City city, (string, string) excludedPairKey)
+    {
+        // Only a use that could take the slot this quarter competes: one
+        // flown by an idle aircraft. A use that first needs an aircraft
+        // bought or leased can't take it before that aircraft arrives -
+        // measured, letting those win left 89% of claims unreserved and
+        // the slot to whatever step ran next, profitable or not.
+        var idleTypeIds = context.OwnFleet.Idle.Where(u => !reservedUnitIds.Contains(u.Id)).Select(u => u.Type.Id).ToHashSet();
+        var recentlyShrunk = RecentlyShrunkPairKeys(context, GrowthCooldownQuarters);
+        var growth = context.CurrentRoutes
+            .Where(r => idleTypeIds.Contains(r.Aircraft.Id)
+                && RoutePath.Cities(r.Origin, r.Stops, r.Destination).Any(c => c.Id == city.Id)
+                && !recentlyShrunk.Contains(QuarterEngine.NormalizedPairKey(r.Origin, r.Destination)))
+            .Select(r => MarginalProfitOfAnotherAircraft(context, r, requiresLease: false).Cents);
+        var newRoutes = ProfitCandidates(context, reservedUnitIds, validOriginCityIds,
+                p => (p.Origin.Id == city.Id || p.Destination.Id == city.Id) && QuarterEngine.NormalizedPairKey(p.Origin, p.Destination) != excludedPairKey,
+                slotsReservedByCity, citySpendReservedByCity, requireStopSlots: true)
+            .Where(c => c.UsesIdleUnit)
+            .Select(c => c.Profit.Cents);
+
+        return growth.Concat(newRoutes).Append(0L).Max();
+    }
+
+    /// <summary>Both directions of every pair this airline flies, and of every pair an earlier step opened this quarter (StrategyContext.PairsOpenedThisQuarter): the pairs a new-route search skips.</summary>
+    public static HashSet<(string, string)> ServedPairKeys(StrategyContext context) =>
+        context.CurrentRoutes.Select(r => (r.Origin.Id, r.Destination.Id))
+            .Concat(context.PairsOpenedThisQuarter ?? (IEnumerable<(string, string)>)Array.Empty<(string, string)>())
+            .SelectMany(k => new[] { k, (k.Item2, k.Item1) })
+            .ToHashSet();
+
+    /// <summary>
+    /// The context a quarter's later steps decide with once earlier ones
+    /// have placed <paramref name="orders"/>: every pair a RouteOrder there
+    /// opens (one this airline doesn't fly yet) joins
+    /// StrategyContext.PairsOpenedThisQuarter, so no later step opens it
+    /// again. The same context back when nothing new was opened.
+    /// </summary>
+    public static StrategyContext WithPairsOpenedBy(StrategyContext context, IEnumerable<QuarterOrder> orders)
+    {
+        var flown = context.CurrentRoutes.Select(r => QuarterEngine.NormalizedPairKey(r.Origin, r.Destination)).ToHashSet();
+        var opened = orders.OfType<RouteOrder>()
+            .Select(o => QuarterEngine.NormalizedPairKey(o.Origin, o.Destination))
+            .Where(k => !flown.Contains(k))
+            .Concat(context.PairsOpenedThisQuarter ?? (IEnumerable<(string, string)>)Array.Empty<(string, string)>())
+            .ToHashSet();
+
+        return opened.Count == (context.PairsOpenedThisQuarter?.Count ?? 0) ? context : context with { PairsOpenedThisQuarter = opened };
+    }
+
+    /// <summary>The accepts filter for a strategy that only ever opens routes inside its home region (ActOnOrderReasons): every swap and growth reason, and new-route reasons with both ends at home.</summary>
+    public static Func<AircraftPurpose, bool> HomeRegionOnly(StrategyContext context) =>
+        p => p.Kind != AircraftPurposeKind.NewRoute || (p.Origin.Region == context.HomeRegion && p.Destination.Region == context.HomeRegion);
 
     /// <summary>
     /// AI-type-swap follow-up (docs/AI_AIRCRAFT_TYPE_SWAP_DESIGN.md,
@@ -930,9 +1269,74 @@ public static class AiToolkit
         }
 
         var canBuyOutright = context.AvailableCash is not null
+            && CanPurchase(context, best.Type)
             && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(best.Type));
 
         return (best.Type, delta, best.UsesIdleUnit, canBuyOutright);
+    }
+
+    /// <summary>
+    /// The passengers this airline could expect on one of its own routes
+    /// with unlimited seats, from what a player sees of that route: the
+    /// ones it really carried last quarter (BestAvailableCarried) plus its
+    /// unmet demand (UnmetDemand - the ones it turned away, split with
+    /// every rival on the pair).
+    /// </summary>
+    public static long ExpectedRouteDemand(StrategyContext context, Route route, long soloCarried)
+    {
+        var carried = BestAvailableCarried(route, soloCarried, context);
+        return carried + UnmetDemand(context, route, carried);
+    }
+
+    /// <summary>
+    /// Passengers a route would gain from more seats: none when it had
+    /// empty seats last quarter (from rivals or thin demand); otherwise
+    /// the ones it turned away (LastQuarterTurnedAwayByRoute - local
+    /// passengers and connecting ones for whom this leg was the full one,
+    /// docs/CONNECTING_PASSENGERS_DESIGN.md), split evenly with every
+    /// rival on the pair, or without that record the pair's own local
+    /// demand split the same way, less what it already carries.
+    /// </summary>
+    private static long UnmetDemand(StrategyContext context, Route route, long currentCarried)
+    {
+        if (currentCarried < route.SeatsPerQuarter)
+        {
+            return 0;
+        }
+
+        var pairKey = QuarterEngine.NormalizedPairKey(route.Origin, route.Destination);
+        var rivalPresence = context.RivalPresenceByPairKey?.GetValueOrDefault(pairKey) ?? 0;
+
+        return context.LastQuarterTurnedAwayByRoute is { } turnedAway
+            ? turnedAway.GetValueOrDefault(pairKey) / (rivalPresence + 1)
+            : Math.Max(0, context.DemandModel.ForPair(route.Origin, route.Destination).PassengersPerQuarter / (rivalPresence + 1) - currentCarried);
+    }
+
+    /// <summary>
+    /// Swap-sizing follow-up (2026-11-25): how many aircraft of
+    /// <paramref name="newType"/> a swap should put on the route - enough
+    /// seats for the route's expected demand (ExpectedRouteDemand: what it
+    /// carried plus what it turned away last quarter), at least 1, and
+    /// never more than the route flies now (the engine's own limit on an
+    /// AdjustRouteOrder). Sizing to demand rather than the old aircraft
+    /// count is what stops a swap to a much bigger type from landing three
+    /// widebodies on a route two narrowbodies used to fill - and counting
+    /// turned-away passengers is what stops a full route from being
+    /// re-fleeted smaller than its real market.
+    /// </summary>
+    public static int SwapTargetCount(StrategyContext context, RouteLoad load, AircraftType newType, StopList stops)
+    {
+        var seatsPerAircraft = new Route(load.Route.Origin, load.Route.Destination, newType, AircraftCount: 1, Stops: stops).SeatsPerQuarter;
+
+        if (load.Route.AircraftCount <= 1 || seatsPerAircraft <= 0)
+        {
+            return 1;
+        }
+
+        var expected = ExpectedRouteDemand(context, load.Route, load.PassengersCarried);
+        var needed = (int)Math.Min(int.MaxValue, (expected + seatsPerAircraft - 1) / seatsPerAircraft);
+
+        return Math.Clamp(needed, 1, load.Route.AircraftCount);
     }
 
     /// <summary>
@@ -951,63 +1355,106 @@ public static class AiToolkit
     /// unit is delivered and shows up idle, a later quarter's own
     /// re-evaluation naturally proposes the swap via the idle-unit path,
     /// with no separate cross-quarter "intent" tracking needed.
+    ///
+    /// Swap-sizing follow-up (2026-11-25): the swap is sized to the
+    /// route's expected demand (SwapTargetCount), and so is the
+    /// acquisition. With at least that many unreserved idle units of the
+    /// new type on hand the swap happens now at that count; with fewer,
+    /// the shortfall is bought or leased in one order (1 action) and the
+    /// swap waits for delivery, when the idle-unit path sees enough units.
+    /// While aircraft acquired for this route's swap are still on order or
+    /// held on arrival (StrategyContext.InHandOrOnOrderFor), nothing more is
+    /// proposed - the swap is under way, so a production line's wait never
+    /// gets the same aircraft ordered twice. The order carries the swap as
+    /// its reason (AircraftPurpose), so when the aircraft arrive
+    /// ActOnOrderReasons makes the swap before anything else can take them.
+    /// Buying several needs the comfortable cash for all of them, else they
+    /// are leased. allowLeaseOrBuy false (DistressStrategy) never acquires:
+    /// the swap uses whatever idle units are on hand, as many as needed.
     /// </summary>
     public static void TryProposeTypeSwap(
         StrategyContext context, RouteLoad load,
         (AircraftType Type, Money ProfitDelta, bool UsesIdleUnit, bool CanBuyOutright)? candidate,
-        List<QuarterOrder> orders, HashSet<int> reservedUnitIds, ref int spent)
+        List<QuarterOrder> orders, HashSet<int> reservedUnitIds, ref int spent, bool allowLeaseOrBuy = true)
     {
-        if (candidate is null)
+        // Every path - swap now, buy, or lease - costs exactly 1 action:
+        // the swap is the only one that touches the route this quarter,
+        // since both AircraftOrder and LeaseAircraftOrder deliver later,
+        // with the AdjustRouteOrder itself waiting for that delivery.
+        if (candidate is null || spent + 1 > context.ActionCap)
         {
             return;
         }
 
-        // Each path's own real cost is checked against the budget
-        // separately, not a shared "idle vs. everything else" figure -
-        // though all three cost exactly 1 action now: the idle-unit path
-        // (just AdjustRouteOrder) is the only one that touches the route
-        // this quarter, since both AircraftOrder and LeaseAircraftOrder
-        // deliver later, with the AdjustRouteOrder itself waiting for
-        // that future delivery either way.
-        if (candidate.Value.UsesIdleUnit)
+        var type = candidate.Value.Type;
+        var stops = SwapStops(load.Route, type)!.Value;
+        var purpose = new AircraftPurpose(AircraftPurposeKind.TypeSwap, load.Route.Origin, load.Route.Destination);
+
+        // A swap already under way on this route - aircraft arrived for it
+        // (held, or swapping this quarter in ActOnOrderReasons) or still on
+        // order - is left to finish. Ordering again here double-counted
+        // aircraft the reasons step had already held, and the surplus sat
+        // idle once the swap was done.
+        if (context.InHandOrOnOrderFor(purpose) > 0)
         {
-            if (spent + 1 > context.ActionCap)
+            return;
+        }
+
+        var target = SwapTargetCount(context, load, type, stops);
+        var idleUnits = QuarterEngine.IdleUnitsForRoute(context.OwnFleet, type, load.Route.Origin, load.Route.Destination)
+            .Where(u => !reservedUnitIds.Contains(u.Id))
+            .ToList();
+
+        if (idleUnits.Count >= target || (idleUnits.Count > 0 && !allowLeaseOrBuy))
+        {
+            var count = Math.Min(target, idleUnits.Count);
+
+            foreach (var idleUnit in idleUnits.Take(count))
             {
-                return;
+                reservedUnitIds.Add(idleUnit.Id);
             }
 
-            var idleUnit = context.OwnFleet.Idle.Where(u => u.Type.Id == candidate.Value.Type.Id && !reservedUnitIds.Contains(u.Id)).OrderBy(u => u.Id).First();
-            reservedUnitIds.Add(idleUnit.Id);
-            orders.Add(new AdjustRouteOrder(load.Route.Origin, load.Route.Destination, candidate.Value.Type, SwapStops(load.Route, candidate.Value.Type)!.Value));
+            orders.Add(new AdjustRouteOrder(load.Route.Origin, load.Route.Destination, type, stops, count));
             spent += 1;
+            return;
         }
-        else if (candidate.Value.CanBuyOutright)
-        {
-            if (spent + 1 > context.ActionCap)
-            {
-                return;
-            }
 
-            orders.Add(new AircraftOrder(candidate.Value.Type, Quantity: 1));
-            spent += 1; // no AdjustRouteOrder yet - nothing to assign until delivery
-        }
-        else
+        if (!allowLeaseOrBuy)
         {
-            if (spent + 1 > context.ActionCap)
-            {
-                return;
-            }
-
-            // Leasing resolves next quarter now (two-phase,
-            // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - submit it alone, 1
-            // action, no AdjustRouteOrder yet (mirroring the CanBuyOutright
-            // branch above). Once delivered it shows up idle and a later
-            // quarter's own re-evaluation proposes the swap via the
-            // UsesIdleUnit branch above.
-            orders.Add(new LeaseAircraftOrder(candidate.Value.Type, Quantity: 1));
-            spent += 1; // no AdjustRouteOrder yet - nothing to assign until delivery
+            return;
         }
+
+        var shortfall = target - idleUnits.Count;
+
+        var canBuyAll = candidate.Value.CanBuyOutright
+            && CanPurchase(context, type)
+            && (shortfall == 1 || (context.AvailableCash is not null && FinancialState.CanAfford(context.AvailableCash.Value, BaselineAi.ComfortableOrderCost(type) * shortfall)));
+
+        if (!canBuyAll && !CanLease(context, type))
+        {
+            return; // neither order would be accepted
+        }
+
+        // Leasing resolves next quarter (two-phase,
+        // docs/AIRCRAFT_ACQUISITION_ROADMAP.md), possibly only in part when
+        // the type's lease pool is contested; a later quarter's
+        // re-evaluation then leases the rest of the shortfall.
+        orders.Add(canBuyAll ? new AircraftOrder(type, Quantity: shortfall, purpose) : new LeaseAircraftOrder(type, Quantity: shortfall, purpose));
+        spent += 1; // no AdjustRouteOrder yet - nothing to assign until delivery
     }
+
+    /// <summary>
+    /// Can this airline buy <paramref name="type"/> new right now
+    /// (StrategyContext.PurchasableOrEraTypes)? A type out of production or
+    /// under a trade restriction can't be bought, though it may still be
+    /// leasable - an AircraftOrder for it is rejected by the engine.
+    /// </summary>
+    public static bool CanPurchase(StrategyContext context, AircraftType type) =>
+        context.PurchasableOrEraTypes.Any(t => t.Id == type.Id);
+
+    /// <summary>Can this airline lease <paramref name="type"/> right now (StrategyContext.LeasableOrEraTypes)?</summary>
+    public static bool CanLease(StrategyContext context, AircraftType type) =>
+        context.LeasableOrEraTypes.Any(t => t.Id == type.Id);
 
     /// <summary>M55 (proposed, tunable) — a route shrunk within this many quarters of context.QuarterNumber is excluded from being picked as "best performing" to grow. See RecentlyShrunkPairKeys.</summary>
     public const int GrowthCooldownQuarters = 2;
@@ -1199,9 +1646,7 @@ public static class AiToolkit
 
         var validOriginCityIds = ValidOriginCityIds(context);
 
-        var served = context.CurrentRoutes
-            .SelectMany(r => new[] { (r.Origin.Id, r.Destination.Id), (r.Destination.Id, r.Origin.Id) })
-            .ToHashSet();
+        var served = ServedPairKeys(context);
 
         var candidateTypes = context.OwnFleet.Idle
             .Where(u => !reservedUnitIds.Contains(u.Id))
@@ -1465,16 +1910,8 @@ public static class AiToolkit
     {
         var pair = context.DemandModel.ForPair(route.Origin, route.Destination);
         var currentCarried = BestAvailableCarried(route, Math.Min(pair.PassengersPerQuarter, route.SeatsPerQuarter), context);
-        var pairKey = QuarterEngine.NormalizedPairKey(route.Origin, route.Destination);
-        var rivalPresence = context.RivalPresenceByPairKey?.GetValueOrDefault(pairKey) ?? 0;
         var addedSeats = (route with { AircraftCount = route.AircraftCount + 1 }).SeatsPerQuarter - route.SeatsPerQuarter;
-
-        var unmet = currentCarried < route.SeatsPerQuarter
-            ? 0
-            : context.LastQuarterTurnedAwayByRoute is { } turnedAway
-                ? turnedAway.GetValueOrDefault(pairKey) / (rivalPresence + 1)
-                : Math.Max(0, pair.PassengersPerQuarter / (rivalPresence + 1) - currentCarried);
-        var extraCarried = Math.Min(unmet, addedSeats);
+        var extraCarried = Math.Min(UnmetDemand(context, route, currentCarried), addedSeats);
 
         return FareCalculator.EstimatedProfit(route with { AircraftCount = 1 }, extraCarried, includeLeaseFee: requiresLease);
     }
@@ -1533,35 +1970,43 @@ public static class AiToolkit
         if (forIdle is not null)
         {
             orders.Add(new RouteOrder(forIdle.Origin, forIdle.Destination, forIdle.Aircraft, forIdle.Stops));
-            reservedUnitIds.Add(idleUnits.First(u => u.Type.Id == forIdle.Aircraft.Id).Id);
+            reservedUnitIds.Add(QuarterEngine.IdleUnitsForRoute(context.OwnFleet, forIdle.Aircraft, forIdle.Origin, forIdle.Destination).First(u => !reservedUnitIds.Contains(u.Id)).Id);
             BaselineAi.ReserveSlots(forIdle.Origin, forIdle.Destination, slotsReservedByCity, forIdle.Stops);
             ReserveCityWideSlots(forIdle.Origin, forIdle.Destination, citySpendReservedByCity);
             spent += 1;
             return;
         }
 
-        var toBuy = context.AvailableCash is null ? null : Best(growable.Where(r =>
+        // An aircraft already acquired to grow a route - on order, or
+        // arrived and held - is placed by ActOnOrderReasons: ordering
+        // another for the same route would only double the order.
+        var acquirable = growable.Where(r => context.InHandOrOnOrderFor(GrowPurpose(r)) == 0).ToList();
+
+        var toBuy = context.AvailableCash is null ? null : Best(acquirable.Where(r =>
             (context.PurchasableTypes is null || context.PurchasableTypes.Contains(r.Aircraft))
             && FinancialState.CanAfford(context.AvailableCash.Value, r.Aircraft.Cost * cashComfortMultiplier)), requiresLease: false);
 
         if (toBuy is not null)
         {
-            // Delivered idle; a later quarter's idle-first pass places it.
-            orders.Add(new AircraftOrder(toBuy.Aircraft, Quantity: 1));
+            // Delivered idle; ActOnOrderReasons places it on this route.
+            orders.Add(new AircraftOrder(toBuy.Aircraft, Quantity: 1, GrowPurpose(toBuy)));
             spent += 1;
             return;
         }
 
-        var toLease = Best(growable.Where(r => context.LeasableTypes is null || context.LeasableTypes.Contains(r.Aircraft)), requiresLease: true);
+        var toLease = Best(acquirable.Where(r => context.LeasableTypes is null || context.LeasableTypes.Contains(r.Aircraft)), requiresLease: true);
 
         if (toLease is not null)
         {
             // Leasing resolves next quarter (two-phase,
             // docs/AIRCRAFT_ACQUISITION_ROADMAP.md) - 1 action, no paired
-            // RouteOrder; the unit shows up idle and is placed then.
-            orders.Add(new LeaseAircraftOrder(toLease.Aircraft, Quantity: 1));
+            // RouteOrder; the unit shows up idle and ActOnOrderReasons
+            // places it on this route.
+            orders.Add(new LeaseAircraftOrder(toLease.Aircraft, Quantity: 1, GrowPurpose(toLease)));
             spent += 1;
         }
+
+        static AircraftPurpose GrowPurpose(Route route) => new(AircraftPurposeKind.GrowRoute, route.Origin, route.Destination);
     }
 
     /// <summary>
@@ -1678,9 +2123,7 @@ public static class AiToolkit
     /// </summary>
     private static PairDemand? FindBestUnservedPairFromValidOrigin(StrategyContext context, IReadOnlySet<string> validOriginCityIds, AircraftType aircraft)
     {
-        var served = context.CurrentRoutes
-            .SelectMany(r => new[] { (r.Origin.Id, r.Destination.Id), (r.Destination.Id, r.Origin.Id) })
-            .ToHashSet();
+        var served = ServedPairKeys(context);
 
         return context.DemandModel.AllPairs(context.AllCities)
             .Where(p => !served.Contains((p.Origin.Id, p.Destination.Id)))
@@ -1724,6 +2167,60 @@ public static class AiToolkit
     /// against an immediate re-open regardless.
     /// </summary>
     private const int SustainedSingleAircraftClosureThreshold = 8;
+
+    /// <summary>
+    /// Idle-fleet cleanup: a leased unit idle this many consecutive
+    /// quarter-ends is handed back (RetireAircraftOrder on a leased unit
+    /// returns it, ending its LeaseFeeRatePerQuarter charge). A 300-game
+    /// Hard sweep found about two-thirds of all idle aircraft-time came
+    /// from spells of 21+ quarters, with single-quarter waits (a lease
+    /// delivered a quarter ahead of its route) only 3-4% - 4 quarters
+    /// sits well clear of the short waits while catching the chronic
+    /// ones, including leased 1950s piston types still paying fees in
+    /// the 2000s.
+    /// </summary>
+    public const int LeasedIdleReturnQuarters = 4;
+
+    /// <summary>
+    /// Idle-fleet cleanup: an owned unit idle this many consecutive
+    /// quarter-ends is sold (RetirementResaleFraction) - but only once its
+    /// type is out of production. Deliberately narrower than "retire
+    /// anything idle": a current type parked for a while is still a
+    /// plausible next route's aircraft, while an obsolete one is only ever
+    /// a museum piece the AI forgot about (the same sweep's most-idle
+    /// late-game types were Comet, DC-7, Trident and IL-18).
+    /// </summary>
+    public const int OwnedObsoleteIdleRetireQuarters = 8;
+
+    /// <summary>
+    /// Idle-fleet cleanup: idle units this airline should hand back or sell
+    /// this quarter (see LeasedIdleReturnQuarters/
+    /// OwnedObsoleteIdleRetireQuarters). Skips units already reserved for
+    /// this quarter's own orders and units an earlier rule already retired.
+    /// Empty when IdleQuartersByUnitId isn't tracked. Ordered by unit id.
+    /// </summary>
+    public static IReadOnlyList<FleetUnit> LongIdleUnitsToShed(StrategyContext context, IReadOnlySet<int> reservedUnitIds, IReadOnlyList<QuarterOrder> ordersSoFar)
+    {
+        if (context.IdleQuartersByUnitId is null)
+        {
+            return Array.Empty<FleetUnit>();
+        }
+
+        var alreadyRetired = ordersSoFar.OfType<RetireAircraftOrder>().Select(o => o.UnitId).ToHashSet();
+        var year = Timeline.YearForQuarter(context.QuarterNumber);
+
+        return context.OwnFleet.Idle
+            .Where(u => !reservedUnitIds.Contains(u.Id) && !alreadyRetired.Contains(u.Id))
+            .Where(u =>
+            {
+                var idleQuarters = context.IdleQuartersByUnitId.GetValueOrDefault(u.Id);
+                return u.Mode == FleetOwnershipMode.Leased
+                    ? idleQuarters >= LeasedIdleReturnQuarters
+                    : idleQuarters >= OwnedObsoleteIdleRetireQuarters && !Timeline.IsAvailableForPurchase(u.Type, year);
+            })
+            .OrderBy(u => u.Id)
+            .ToList();
+    }
 
     /// <summary>
     /// A single-aircraft, uncontested route unprofitable for at least
@@ -1936,12 +2433,23 @@ public static class AiToolkit
             }
         }
 
+        // Routes an earlier step already changes this quarter - a swap, or
+        // another aircraft - are left as they are: cutting, shrinking,
+        // closing or re-swapping one of them works against that change. A
+        // swap made from an arrived aircraft's reason (ActOnOrderReasons)
+        // and then shrunk in this loop parked one of the brand-new
+        // aircraft, which the shrink detaches first once the swap is made.
+        var changedThisQuarter = orders.OfType<AdjustRouteOrder>().Select(o => QuarterEngine.NormalizedPairKey(o.Origin, o.Destination))
+            .Concat(orders.OfType<RouteOrder>().Select(o => QuarterEngine.NormalizedPairKey(o.Origin, o.Destination)))
+            .ToHashSet();
+        var unchangedLoads = routeLoads.Where(l => !changedThisQuarter.Contains(QuarterEngine.NormalizedPairKey(l.Route.Origin, l.Route.Destination))).ToList();
+
         // The one sustained-loss closure this airline makes this quarter
         // (see SustainedSingleAircraftClosureThreshold): its worst-losing
         // eligible route, ties broken by pair id. One per quarter is what
         // keeps a backlog from closing all at once.
         var closureTarget = enableSustainedSingleAircraftClosure
-            ? routeLoads
+            ? unchangedLoads
                 .Select(load => (Load: load, Profit: FareCalculator.EstimatedProfit(load.Route, BestAvailableCarried(load.Route, load.PassengersCarried, context))))
                 .Where(x => x.Profit < Money.Zero && IsSustainedClosureEligible(context, x.Load.Route))
                 .OrderBy(x => x.Profit.Cents)
@@ -1961,7 +2469,7 @@ public static class AiToolkit
         // RouteEvaluator's own solo estimate, already accurate for an
         // uncontested route). Free action (Private, per CLAUDE.md), so
         // every qualifying route gets a response each quarter.
-        foreach (var load in routeLoads)
+        foreach (var load in unchangedLoads)
         {
             var carried = BestAvailableCarried(load.Route, load.PassengersCarried, context);
             var profit = FareCalculator.EstimatedProfit(load.Route, carried);
@@ -1975,7 +2483,7 @@ public static class AiToolkit
                 if (enableProactiveTypeSwap && !recentlySwapped.Contains(QuarterEngine.NormalizedPairKey(load.Route.Origin, load.Route.Destination)))
                 {
                     var proactiveCandidate = EvaluateTypeSwapCandidate(context, load, reservedUnitIds, isReactive: false, allowTypeSwapLeaseOrBuy);
-                    TryProposeTypeSwap(context, load, proactiveCandidate, orders, reservedUnitIds, ref spent);
+                    TryProposeTypeSwap(context, load, proactiveCandidate, orders, reservedUnitIds, ref spent, allowTypeSwapLeaseOrBuy);
                 }
 
                 continue;
@@ -2022,7 +2530,7 @@ public static class AiToolkit
                 if (reactiveCandidate is not null)
                 {
                     var spentBeforeSwap = spent;
-                    TryProposeTypeSwap(context, load, reactiveCandidate, orders, reservedUnitIds, ref spent);
+                    TryProposeTypeSwap(context, load, reactiveCandidate, orders, reservedUnitIds, ref spent, allowTypeSwapLeaseOrBuy);
 
                     if (spent > spentBeforeSwap)
                     {
@@ -2093,6 +2601,11 @@ public static class AiToolkit
             .OrderBy(u => u.Id))
         {
             orders.Add(new RetireAircraftOrder(stranded.Id));
+        }
+
+        foreach (var longIdle in LongIdleUnitsToShed(context, reservedUnitIds, orders))
+        {
+            orders.Add(new RetireAircraftOrder(longIdle.Id));
         }
 
         if (context.AvailableCash is not null && context.CurrentDebtBalance is not null

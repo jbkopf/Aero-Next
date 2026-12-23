@@ -55,7 +55,7 @@ public static class LeaseAllocationResolver
 
     public static LeaseRequestBoard Submit(LeaseRequestBoard board, Airline airline, LeaseAircraftOrder order, int currentQuarter)
     {
-        var pending = new PendingLeaseRequest(airline, order.Type, order.Quantity, currentQuarter);
+        var pending = new PendingLeaseRequest(airline, order.Type, order.Quantity, currentQuarter, order.Purpose);
 
         return board with { Queue = board.Queue.Append(pending).ToList() };
     }
@@ -151,15 +151,26 @@ public static class LeaseAllocationResolver
 
             foreach (var (airline, _) in requestByAirline)
             {
-                var quantity = allocatedByAirlineName[airline.Name];
+                var left = allocatedByAirlineName[airline.Name];
 
-                if (quantity <= 0)
+                // The airline's allocation fills its own requests in the
+                // order it submitted them, one delivery per request, so
+                // every unit keeps the reason (AircraftPurpose) it was
+                // requested for. A single request - the usual case - is
+                // one delivery for the whole allocation, as before.
+                foreach (var request in typeGroup.Where(p => p.Airline.Name == airline.Name))
                 {
-                    continue;
-                }
+                    var quantity = Math.Min(left, request.Quantity);
 
-                var upfrontCost = new Money((long)Math.Round(type.Cost.Cents * LeaseUpfrontCostFraction * quantity, MidpointRounding.AwayFromZero));
-                deliveries.Add(new LeaseDelivery(airline, type, quantity, upfrontCost, currentQuarter));
+                    if (quantity <= 0)
+                    {
+                        break;
+                    }
+
+                    left -= quantity;
+                    var upfrontCost = new Money((long)Math.Round(type.Cost.Cents * LeaseUpfrontCostFraction * quantity, MidpointRounding.AwayFromZero));
+                    deliveries.Add(new LeaseDelivery(airline, type, quantity, upfrontCost, currentQuarter, request.Purpose));
+                }
             }
         }
 

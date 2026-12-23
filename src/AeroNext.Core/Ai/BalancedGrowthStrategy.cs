@@ -183,6 +183,11 @@ public sealed class BalancedGrowthStrategy : IAiStrategy
         var touchedRegions = AiToolkit.TouchedRegions(context);
         var targetRegionCount = context.TargetRegionCountOverride ?? DefaultTargetRegionCount;
 
+        // Aircraft that arrived for a reason go to it before anything else
+        // (AiToolkit.ActOnOrderReasons).
+        AiToolkit.ActOnOrderReasons(context, orders, reservedUnitIds, slotsReservedByCity, citySpendReservedByCity, ref spent);
+        context = AiToolkit.WithPairsOpenedBy(context, orders); // pairs opened so far count as served from here on
+
         // Reinforce what's already there first - the same "proven demand
         // beats an open bet" priority NetworkOptimizerStrategy's own step
         // 2 uses: idle aircraft onto the existing route they'd earn most
@@ -221,6 +226,7 @@ public sealed class BalancedGrowthStrategy : IAiStrategy
         // through to the exact original search - no regionsLed data
         // (RegionsNotYetLed null) also falls straight through, since
         // BothEndpointsTouchedAndAtLeastOneUnled can never match without it.
+        context = AiToolkit.WithPairsOpenedBy(context, orders);
         if (spent + 1 <= context.ActionCap)
         {
             var regionsNotYetLed = AiToolkit.RegionsNotYetLed(context);
@@ -263,6 +269,7 @@ public sealed class BalancedGrowthStrategy : IAiStrategy
         // (that's NetworkOptimizerStrategy's own job).
         AiToolkit.ApplyMarketingCampaign(context, orders, ref spent);
 
+        context = AiToolkit.WithPairsOpenedBy(context, orders);
         AiToolkit.ApplyManagementToolkit(context, orders, reservedUnitIds, spent, enableSustainedSingleAircraftClosure: true, enableReactiveTypeSwap: true, enableProactiveTypeSwap: true);
 
         return orders;

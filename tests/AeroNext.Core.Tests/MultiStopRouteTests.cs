@@ -361,6 +361,42 @@ public class MultiStopRouteTests
     }
 
     [Fact]
+    public void RunQuarter_SwapKeepingSeveralAircraftThatAddsAStop_NeedsASlotPerAircraft()
+    {
+        var current = new[] { new Route(Origin, Destination, LongRange, 2) };
+        var order = new AdjustRouteOrder(Origin, Destination, ShortRange, StopList.Of(Stop), AircraftCount: 2);
+
+        var blocked = Run(new[] { order }, current, new Dictionary<string, int> { ["stp"] = 1 });
+        var allowed = Run(new[] { order }, current, new Dictionary<string, int> { ["stp"] = 2 });
+
+        Assert.Single(blocked.RejectedOrders);
+        var route = Assert.Single(allowed.Routes);
+        Assert.Equal(2, route.AircraftCount);
+        Assert.Equal(StopList.Of(Stop), route.Stops);
+    }
+
+    [Fact]
+    public void RunQuarter_SwapKeepingSeveralAircraftThatAddsAStop_SpendsASlotPerAircraft()
+    {
+        // 3 free slots: the 2-aircraft swap takes 2, leaving exactly 1 for
+        // the next route through the stop and none for the one after.
+        var other = MakeCity("oth", 10);
+        var current = new[] { new Route(Origin, Destination, LongRange, 2) };
+        var orders = new QuarterOrder[]
+        {
+            new AdjustRouteOrder(Origin, Destination, ShortRange, StopList.Of(Stop), AircraftCount: 2),
+            new RouteOrder(other, Stop, ShortRange),
+            new RouteOrder(other, Stop, ShortRange),
+        };
+
+        var result = QuarterEngine.RunQuarter(1, current, QuarterEngine.BaseActionCap, orders, new[] { Origin, Stop, Destination, other }, new GravityDemandModel(),
+            availableSlotsByCity: new Dictionary<string, int> { ["stp"] = 3 });
+
+        Assert.Equal(2, result.AppliedOrders.Count);
+        Assert.IsType<RouteOrder>(Assert.Single(result.RejectedOrders));
+    }
+
+    [Fact]
     public void RunQuarter_SwapThatAddsAStop_SpendsTheSlot()
     {
         // The swap takes the only free slot at the stop, so a new route

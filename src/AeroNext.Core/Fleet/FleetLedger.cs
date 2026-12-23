@@ -21,7 +21,7 @@ public static class FleetLedger
     /// supplies it here rather than this ledger trying to infer it.
     /// </param>
     public static AirlineFleet ApplyDelivery(AirlineFleet fleet, AircraftDelivery delivery, FleetOwnershipMode mode) =>
-        ApplyDelivery(fleet, delivery.Type, delivery.Quantity, mode);
+        ApplyDelivery(fleet, delivery.Type, delivery.Quantity, mode, delivery.Purpose);
 
     /// <summary>
     /// Same as the AircraftDelivery overload, without needing a full
@@ -29,10 +29,11 @@ public static class FleetLedger
     /// to build one from (QuarterEngine's inline lease resolution, which
     /// only knows the fleet it's updating, not the Airline record).
     /// </summary>
-    public static AirlineFleet ApplyDelivery(AirlineFleet fleet, AircraftType type, int quantity, FleetOwnershipMode mode)
+    /// <param name="purpose">Why these units were acquired (AircraftPurpose) - each new unit carries it until it's put on a route.</param>
+    public static AirlineFleet ApplyDelivery(AirlineFleet fleet, AircraftType type, int quantity, FleetOwnershipMode mode, AircraftPurpose? purpose = null)
     {
         var newUnits = Enumerable.Range(0, quantity)
-            .Select(i => new FleetUnit(fleet.NextUnitId + i, type, mode, AssignedRouteKey: null))
+            .Select(i => new FleetUnit(fleet.NextUnitId + i, type, mode, AssignedRouteKey: null, purpose))
             .ToList();
 
         return fleet with
@@ -51,7 +52,9 @@ public static class FleetLedger
             throw new InvalidOperationException($"Unit {unitId} is already assigned to route '{unit.AssignedRouteKey}'.");
         }
 
-        return Replace(fleet, unit with { AssignedRouteKey = routeKey });
+        // Placed on a route, the unit has done whatever it was acquired
+        // for (or been put to another use) - its reason no longer applies.
+        return Replace(fleet, unit with { AssignedRouteKey = routeKey, Purpose = null });
     }
 
     public static AirlineFleet Unassign(AirlineFleet fleet, int unitId)

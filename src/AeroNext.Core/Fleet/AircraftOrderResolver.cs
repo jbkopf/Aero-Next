@@ -33,7 +33,7 @@ public static class AircraftOrderResolver
 {
     public static AircraftOrderBoard Submit(AircraftOrderBoard board, Airline airline, AircraftOrder order, int currentQuarter)
     {
-        var pending = new PendingAircraftOrder(airline, order.Type, order.Quantity, currentQuarter);
+        var pending = new PendingAircraftOrder(airline, order.Type, order.Quantity, currentQuarter, order.Purpose);
 
         return board with { Queue = board.Queue.Append(pending).ToList() };
     }
@@ -65,7 +65,7 @@ public static class AircraftOrderResolver
                 var shippedQty = Math.Min(pending.Quantity, capacityLeft);
                 capacityLeft -= shippedQty;
 
-                deliveries.Add(new AircraftDelivery(pending.Airline, pending.Type, shippedQty, currentQuarter));
+                deliveries.Add(new AircraftDelivery(pending.Airline, pending.Type, shippedQty, currentQuarter, pending.Purpose));
 
                 if (shippedQty < pending.Quantity)
                 {

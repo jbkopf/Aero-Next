@@ -15,5 +15,9 @@ namespace AeroNext.Core.Fleet;
 /// nothing consumes it yet; a future milestone wiring this into
 /// QuarterEngine will define it (probably matching QuarterEngine.RouteKey's
 /// (Origin, Destination) shape as a string).
+///
+/// Purpose is why this unit was acquired (AircraftPurpose), while it waits
+/// idle for that job - null once it's put on any route, and for a unit
+/// acquired without one.
 /// </summary>
-public sealed record FleetUnit(int Id, AircraftType Type, FleetOwnershipMode Mode, string? AssignedRouteKey);
+public sealed record FleetUnit(int Id, AircraftType Type, FleetOwnershipMode Mode, string? AssignedRouteKey, AircraftPurpose? Purpose = null);

@@ -289,6 +289,18 @@ public static class QuarterEngine
                 continue;
             }
 
+            // One route per city pair (NormalizedPairKey): a RouteOrder
+            // flown the other way round from a route already served, or
+            // from one opened earlier this quarter, would otherwise become
+            // a second, separate route on the same pair - routes are keyed
+            // by direction. Growing a pair is ordered in the direction it
+            // already flies.
+            if (order is RouteOrder directionOrder && CommittedStops(directionOrder.Destination, directionOrder.Origin) is not null)
+            {
+                rejected.Add(order);
+                continue;
+            }
+
             if (order is AdjustRouteOrder swapStopsOrder && !RoutePath.AreValidStops(swapStopsOrder.Origin, swapStopsOrder.Stops, swapStopsOrder.Destination))
             {
                 rejected.Add(order);
@@ -346,6 +358,19 @@ public static class QuarterEngine
                     rejected.Add(order);
                     continue;
                 }
+
+                // A swap can keep up to the route's current count, never
+                // grow it - growth is RouteOrder's job. Fleet-aware mode
+                // checks the real assigned-unit count below; permissive
+                // mode has no units, so it uses the quarter-start route.
+                var permissiveSwapCountTooHigh = workingFleet is null && swapValidityOrder.AircraftCount > 1
+                    && swapValidityOrder.AircraftCount > (currentRoutes.FirstOrDefault(r => r.Origin.Id == swapValidityOrder.Origin.Id && r.Destination.Id == swapValidityOrder.Destination.Id)?.AircraftCount ?? 0);
+
+                if (swapValidityOrder.AircraftCount < 1 || permissiveSwapCountTooHigh)
+                {
+                    rejected.Add(order);
+                    continue;
+                }
             }
 
             if (order is AircraftOrder aircraftOrder && availableCash is not null)
@@ -391,13 +416,13 @@ public static class QuarterEngine
                 }
             }
 
-            // A swap resets the route to 1 aircraft, so a city it already
-            // touched never needs a new slot - only a stop it didn't make
-            // before does.
+            // A swap never flies more aircraft than the route had, so a
+            // city it already touched never needs a new slot - only a stop
+            // it didn't make before does, one slot per aircraft kept.
             if (order is AdjustRouteOrder swapSlotOrder && availableSlotsByCity is not null)
             {
                 var blockedAtANewStop = NewStopsForSwap(swapSlotOrder, CommittedStops(swapSlotOrder.Origin, swapSlotOrder.Destination)).Any(city =>
-                    availableSlotsByCity.GetValueOrDefault(city.Id) - slotsSpentByCity.GetValueOrDefault(city.Id) <= 0);
+                    availableSlotsByCity.GetValueOrDefault(city.Id) - slotsSpentByCity.GetValueOrDefault(city.Id) < swapSlotOrder.AircraftCount);
 
                 if (blockedAtANewStop)
                 {
@@ -572,9 +597,7 @@ public static class QuarterEngine
                     continue;
                 }
 
-                unitToAssign = workingFleet.Idle
-                    .Where(u => u.Type.Id == routeOrder.Aircraft.Id)
-                    .OrderBy(u => u.Id)
+                unitToAssign = IdleUnitsForRoute(workingFleet, routeOrder.Aircraft, routeOrder.Origin, routeOrder.Destination)
                     .FirstOrDefault();
 
                 if (unitToAssign is null)
@@ -584,7 +607,7 @@ public static class QuarterEngine
                 }
             }
 
-            FleetUnit? unitToAssignForSwap = null;
+            IReadOnlyList<FleetUnit>? unitsToAssignForSwap = null;
             IReadOnlyList<FleetUnit>? unitsToDetachForSwap = null;
 
             if (order is AdjustRouteOrder swapOrder && workingFleet is not null)
@@ -592,12 +615,13 @@ public static class QuarterEngine
                 var swapRouteKey = RouteKeyString(swapOrder.Origin, swapOrder.Destination);
                 unitsToDetachForSwap = workingFleet.Units.Where(u => u.AssignedRouteKey == swapRouteKey).OrderBy(u => u.Id).ToList();
 
-                unitToAssignForSwap = workingFleet.Idle
-                    .Where(u => u.Type.Id == swapOrder.AircraftType.Id)
-                    .OrderBy(u => u.Id)
-                    .FirstOrDefault();
+                unitsToAssignForSwap = IdleUnitsForRoute(workingFleet, swapOrder.AircraftType, swapOrder.Origin, swapOrder.Destination)
+                    .Take(swapOrder.AircraftCount)
+                    .ToList();
 
-                if (unitToAssignForSwap is null)
+                // Needs AircraftCount idle units of the new type, and can't
+                // keep more aircraft than the route actually flies now.
+                if (unitsToAssignForSwap.Count < swapOrder.AircraftCount || swapOrder.AircraftCount > unitsToDetachForSwap.Count)
                 {
                     rejected.Add(order);
                     continue;
@@ -638,7 +662,7 @@ public static class QuarterEngine
                 committedTypeByPair[(appliedRouteOrder.Origin.Id, appliedRouteOrder.Destination.Id)] = appliedRouteOrder.Aircraft;
             }
 
-            if (order is AdjustRouteOrder appliedSwapOrder && unitToAssignForSwap is not null && workingFleet is not null)
+            if (order is AdjustRouteOrder appliedSwapOrder && unitsToAssignForSwap is not null && workingFleet is not null)
             {
                 foreach (var unit in unitsToDetachForSwap!)
                 {
@@ -646,7 +670,12 @@ public static class QuarterEngine
                 }
 
                 var swapRouteKey = RouteKeyString(appliedSwapOrder.Origin, appliedSwapOrder.Destination);
-                workingFleet = FleetLedger.Assign(workingFleet, unitToAssignForSwap.Id, swapRouteKey);
+
+                foreach (var unit in unitsToAssignForSwap)
+                {
+                    workingFleet = FleetLedger.Assign(workingFleet, unit.Id, swapRouteKey);
+                }
+
                 committedTypeByPair[(appliedSwapOrder.Origin.Id, appliedSwapOrder.Destination.Id)] = appliedSwapOrder.AircraftType;
             }
 
@@ -683,7 +712,7 @@ public static class QuarterEngine
             {
                 foreach (var city in NewStopsForSwap(appliedSwapSlotOrder, CommittedStops(appliedSwapSlotOrder.Origin, appliedSwapSlotOrder.Destination)))
                 {
-                    slotsSpentByCity[city.Id] = slotsSpentByCity.GetValueOrDefault(city.Id) + 1;
+                    slotsSpentByCity[city.Id] = slotsSpentByCity.GetValueOrDefault(city.Id) + appliedSwapSlotOrder.AircraftCount;
                 }
             }
 
@@ -772,12 +801,12 @@ public static class QuarterEngine
     /// Negotiations, aircraft orders, leases, and alliance courting always
     /// cost 1 — contested actions (and leasing, which spends the same
     /// attention even though it isn't contested) have no free variant.
-    /// AdjustRouteOrder also costs 1, flat, regardless of how many
-    /// aircraft were on the route before the swap — it always resets to
-    /// exactly 1 of the new type, so there's no count to scale the price
-    /// by. Reaching a bigger final count afterward is ordinary RouteOrder
-    /// growth at its own existing price, submitted later in the same
-    /// batch or a later quarter — see AdjustRouteOrder's own doc comment.
+    /// AdjustRouteOrder also costs 1, flat, however many aircraft it keeps
+    /// on the route (1 up to the route's current count) — re-equipping a
+    /// route is one decision, and it never adds capacity. Growing past the
+    /// old count is ordinary RouteOrder growth at its own existing price,
+    /// submitted later in the same batch or a later quarter — see
+    /// AdjustRouteOrder's own doc comment.
     /// </summary>
     public static int Cost(QuarterOrder order, IReadOnlyList<Route> currentRoutes) => order switch
     {
@@ -811,12 +840,13 @@ public static class QuarterEngine
     /// than left behind as a zero-capacity ghost once it reaches zero.
     /// Each applied SetFareOrder (M34) overrides FareOverride directly.
     /// Each applied AdjustRouteOrder replaces the pair's entry outright —
-    /// new Aircraft, AircraftCount reset to 1, FareOverride reset to null
-    /// — the one order here that doesn't build on whatever was already at
-    /// that key. Because byKey is mutated in place as this fold runs, a
-    /// RouteOrder for the same pair later in the same `orders` sequence
-    /// correctly sees the just-applied AdjustRouteOrder's new type as
-    /// "already there" and grows AircraftCount from 1, with no special
+    /// new Aircraft, AircraftCount set to the order's own AircraftCount,
+    /// FareOverride reset to null — the one order here that doesn't build
+    /// on whatever was already at that key. Because byKey is mutated in
+    /// place as this fold runs, a RouteOrder for the same pair later in the
+    /// same `orders` sequence correctly sees the just-applied
+    /// AdjustRouteOrder's new type as "already there" and grows
+    /// AircraftCount from there, with no special
     /// casing needed in the RouteOrder branch above — this is what lets a
     /// same-quarter swap-then-grow work end to end. This single fold is
     /// correct in both fleet-aware and permissive mode without needing to
@@ -872,7 +902,7 @@ public static class QuarterEngine
             else if (order is AdjustRouteOrder adjustOrder)
             {
                 var key = (adjustOrder.Origin.Id, adjustOrder.Destination.Id);
-                byKey[key] = new Route(adjustOrder.Origin, adjustOrder.Destination, adjustOrder.AircraftType, AircraftCount: 1, FareOverride: null, adjustOrder.Stops);
+                byKey[key] = new Route(adjustOrder.Origin, adjustOrder.Destination, adjustOrder.AircraftType, adjustOrder.AircraftCount, FareOverride: null, adjustOrder.Stops);
             }
         }
 
@@ -897,9 +927,9 @@ public static class QuarterEngine
 
     /// <summary>
     /// The gate-scarce stops an AdjustRouteOrder lands at that the route
-    /// didn't land at before - the only cities a swap needs a fresh slot
-    /// at, since the swap leaves the route at 1 aircraft. Endpoints never
-    /// change on a swap.
+    /// didn't land at before - the only cities a swap needs fresh slots
+    /// at (one per aircraft kept), since a swap never flies more aircraft
+    /// than the route had. Endpoints never change on a swap.
     /// </summary>
     private static IEnumerable<City> NewStopsForSwap(AdjustRouteOrder order, StopList? currentStops) =>
         order.Stops.Where(stop => stop.GateCapacity is not null && (currentStops ?? StopList.Empty).All(current => current.Id != stop.Id));
@@ -922,6 +952,26 @@ public static class QuarterEngine
     /// </summary>
     public static (string, string) NormalizedPairKey(City a, City b) =>
         string.CompareOrdinal(a.Id, b.Id) <= 0 ? (a.Id, b.Id) : (b.Id, a.Id);
+
+    /// <summary>
+    /// The idle units of <paramref name="type"/> in the order a RouteOrder
+    /// or AdjustRouteOrder on this route takes them: units acquired for
+    /// this route first (FleetUnit.Purpose), then units acquired for no
+    /// reason in particular, then units acquired for another route - each
+    /// group oldest unit first. So an aircraft bought for one route isn't
+    /// handed to another while a spare one would do, yet a reason never
+    /// stops an aircraft from being used. Public so a strategy can reserve
+    /// exactly the units the engine will assign.
+    /// </summary>
+    public static IEnumerable<FleetUnit> IdleUnitsForRoute(AirlineFleet fleet, AircraftType type, City origin, City destination)
+    {
+        var pairKey = NormalizedPairKey(origin, destination);
+
+        return fleet.Idle
+            .Where(u => u.Type.Id == type.Id)
+            .OrderBy(u => u.Purpose is null ? 1 : u.Purpose.PairKey == pairKey ? 0 : 2)
+            .ThenBy(u => u.Id);
+    }
 
     /// <summary>
     /// Aircraft-acquisition-limits follow-up (docs/AIRCRAFT_ACQUISITION_ROADMAP.md):
